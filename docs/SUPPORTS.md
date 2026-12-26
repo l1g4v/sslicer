@@ -31,24 +31,38 @@ CLI: `sslicer support model.stl -o out.stl [--preset light|medium|heavy] [--para
 
 | Model | Anchors grid / auto | Volume mm3 grid / auto | Islands grid / auto | Missed minima grid / auto |
 |---|---|---|---|---|
-| flat 40x40 | 400 / 478 | 2738 / 2950 | 0 / 0 | 0 / 0 |
-| arch 30 mm | 76 / 92 | 1263 / 1105 | 0 / 0 | 2 / 0 |
-| sphere 20 mm | 37 / 159 | 375 / 697 | 0 / 0 | 0 / 0 |
-| floating islands | 22 / 35 | 320 / 361 | 1 / 0 | 3 / 0 |
-| organic | 22 / 43 | 401 / 381 | 3 / 0 | 4 / 0 |
+| flat 40x40 | 400 / 478 | 2736 / 2949 | 0 / 0 | 0 / 0 |
+| arch 30 mm | 76 / 92 | 1253 / 1937 (lattice; tree 1105) | 0 / 0 | 2 / 0 |
+| sphere 20 mm | 37 / 40 | 375 / 313 | 0 / 0 | 0 / 0 |
+| floating islands | 22 / 34 | 319 / 358 | 1 / 0 | 3 / 0 |
+| organic | 22 / 26 | 401 / 202 | 3 / 0 | 4 / 0 |
 
 Auto also has no collisions, weak layers or unrouted anchors on all five.
-206k triangles: 5.2 s end to end (release, 12 threads). Nothing has been printed.
+210k triangles: 5.7 s end to end (release, 12 threads). Nothing has been printed.
 
-## Targets from SPEC 4.5 NOT met
-- Contacts at most 80 % of baseline (sphere, organic): measured 430 % and 195 %.
-  The spec's own 1 mm reinforced spacing in the lowest 2.5 mm drives this.
-- Organic volume at most 70 % of baseline: measured 95 %.
+## Targets from SPEC 4.5
+- NOT met: contacts at most 80 % of baseline. Measured 108 % (sphere) and 118 % (organic). The
+  sphere needs 28 tips by the load model alone, 76 % of baseline. On organic the baseline leaves
+  3 islands and 4 low points unsupported.
+- Met: organic volume at most 70 % of baseline, measured 50 %.
+
+## How contacts are kept few
+- The tight 1 mm spacing applies only within `reinforce_height_mm` of the tip a part starts on,
+  not to the whole lowest zone. Elsewhere the load pass adds contacts where peel force asks.
+- The line where a curved surface passes the critical angle is not a border; only edges sharper
+  than 30 degrees get border spacing.
+- This is less support than a height-based zone gives. It passes the load model with the
+  pessimistic constants, but needs a test print.
 
 ## Deviations and limits
-- Flat faces (under 10 degrees) get no lowest-point reinforcement; per-island lowest point is not reinforced.
-- Lattice needs anchors about one diamond (10 mm) above the raft: use `--lift 15` or more.
-  `auto` picks it for the whole part, not per region. Lattice geometry is inferred; compare with Tango by eye.
-- Not done: suction-cup detection, prune pass, Euler buckling check, base perforation and
+- Per-island lowest points are not reinforced.
+- Lattice needs one cell below the contacts. `SupportParams::fit_lift()` raises the lift for `lattice`
+  mode (13 mm for Medium); `Project::generate_supports` and the CLI call it.
+- `auto` builds a lattice when at least 12 contacts are one cell above the raft; lower ones get trees.
+- A node takes 6 tips, or up to 16 where contacts are dense, before a tip falls back to a tree.
+- Lattice geometry is inferred; compare with Tango by eye.
+- Contacts that cannot be routed get no geometry at all, and are reported.
+- `find_cups` warns about suction cups; they do not add to the load model.
+- Not done: prune pass, Euler buckling check, base perforation and
   non-hull base shapes, slot-angle variants, lattice grid rotation, painted regions (box only).
 - Load pass treats anything touching the plate as held.

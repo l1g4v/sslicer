@@ -6,6 +6,8 @@
 //! callers run slow operations on a clone in a worker thread and swap it in on
 //! success, which also gives snapshot undo.
 
+mod file;
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -25,8 +27,11 @@ use crate::prep::{edge_defects, volume};
 use crate::profile::{Format, Printer, Resin};
 use crate::scene::{Scene, Transform};
 use crate::slice::{JobCtx, Layer, Run, SliceOptions, SliceStats, slice};
-use crate::support::{Island, Region, Report, SupportParams, SupportSet, find_islands};
+use crate::support::{Cup, Island, Region, Report, SupportParams, SupportSet};
+use crate::support::{find_cups, find_islands};
 use crate::support::{geom, lift, validate};
+
+pub use file::{EXTENSION, Setup};
 
 /// Generated supports of one part.
 #[derive(Debug, Clone)]
@@ -383,10 +388,7 @@ impl Project {
 
     /// Rebuilds the support geometry from an edited anchor set.
     pub fn set_supports(&mut self, id: u32, set: SupportSet) -> Result<()> {
-        set.params.validate().map_err(Error::Prep)?;
-        if set.anchors.iter().any(|a| !a.pos.is_finite()) {
-            return Err(bad("a support position is not a number"));
-        }
+        set.validate().map_err(Error::Prep)?;
         let part = lift(&self.get(id)?.mesh, set.params.z_lift_mm);
         self.build(id, part, set)
     }
@@ -435,6 +437,22 @@ impl Project {
         out
     }
 
+    /// Suction cups on a plate, lowest first, with the id of their part.
+    pub fn cups(&self, plate: usize, layer_height: f32, ctx: &JobCtx) -> Vec<(u32, Cup)> {
+        let mut out = Vec::new();
+        for item in self.on_plate(plate) {
+            if ctx.is_cancelled() {
+                break;
+            }
+            let mut meshes = vec![Mesh::clone(&item.mesh)];
+            meshes.extend(item.supports.iter().map(|s| Mesh::clone(&s.mesh)));
+            let found = find_cups(&meshes, layer_height);
+            out.extend(found.into_iter().map(|c| (item.id, c)));
+        }
+        out.sort_by_key(|(_, c)| c.layer);
+        out
+    }
+
     /// The parts and supports of a plate as a slicer scene.
     pub fn scene(&self, plate: usize) -> Scene {
         let mut scene = Scene::new();
@@ -447,7 +465,7 @@ impl Project {
         scene
     }
 
-    /// Slices a plate and checks it for islands. The result holds the exact
+    /// Slices a plate and checks it for islands and suction cups. The result holds the exact
     /// pixels that [`Sliced::export`] writes.
     pub fn slice(
         &self,
@@ -488,6 +506,7 @@ impl Project {
         })?;
         drop(scene);
         let islands = self.islands(plate, resin.layer_height, ctx);
+        let cups = self.cups(plate, resin.layer_height, ctx);
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -498,6 +517,7 @@ impl Project {
             volume_ml: (mm3 / 1000.0) as f32,
             stats,
             islands,
+            cups,
             layers,
         })
     }
@@ -558,6 +578,8 @@ pub struct Sliced {
     pub seconds: f32,
     /// Unsupported islands with the id of their part, lowest first.
     pub islands: Vec<(u32, Island)>,
+    /// Suction cups with the id of their part, lowest first.
+    pub cups: Vec<(u32, Cup)>,
     layers: Vec<Vec<u32>>,
 }
 

@@ -145,6 +145,63 @@ fn acceptance_and_baseline_table() {
     }
 }
 
+/// A box with an inner box cut out by reversed winding.
+fn hollowed(inner_min: Vec3, inner_max: Vec3) -> Mesh {
+    let mut inner = boxed(inner_min, inner_max);
+    inner.triangles.iter_mut().for_each(|t| t.swap(1, 2));
+    join(&[
+        boxed(Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 12.0)),
+        inner,
+    ])
+}
+
+#[test]
+fn suction_cups_need_a_vent() {
+    let (a, b) = (Vec3::new(-6.0, -6.0, 2.0), Vec3::new(6.0, 6.0, 10.0));
+    let find = |m: &Mesh| find_cups(std::slice::from_ref(m), 0.05);
+
+    // Closed all round: resin stays inside.
+    let cups = find(&hollowed(a, b));
+    assert_eq!(cups.len(), 1);
+    assert!(cups[0].sealed);
+    assert_eq!(cups[0].layer, 40);
+    assert!((cups[0].area_mm2 - 144.0).abs() < 8.0, "{cups:?}");
+    assert!(cups[0].pos.truncate().length() < 0.5, "{cups:?}");
+
+    // Open towards the film only, like a mug on its base.
+    let mug = hollowed(a, Vec3::new(b.x, b.y, 12.0));
+    let cups = find(&mug);
+    assert_eq!(cups.len(), 1);
+    assert!(!cups[0].sealed);
+    // A taller neighbour does not change that.
+    let tower = boxed(Vec3::new(15.0, 0.0, 0.0), Vec3::new(20.0, 5.0, 20.0));
+    assert!(!find(&join(&[mug.clone(), tower]))[0].sealed);
+
+    // Open towards the plate: fine when lifted, closed when standing on it.
+    let bell = hollowed(Vec3::new(-6.0, -6.0, 0.0), b);
+    assert_eq!(find(&bell).len(), 1);
+    assert!(find(&lift(&bell, 5.0)).is_empty());
+
+    // Hollowing drills vents, so its result is clean.
+    let solid = boxed(Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 12.0));
+    let hollow = |holes| {
+        let opts = sslicer_core::prep::hollow::HollowOptions {
+            drain_holes: holes,
+            ..Default::default()
+        };
+        lift(
+            &sslicer_core::prep::hollow::hollow(&solid, &opts)
+                .unwrap()
+                .mesh,
+            5.0,
+        )
+    };
+    assert_eq!(find(&hollow(0)).len(), 1);
+    assert!(find(&hollow(2)).is_empty());
+
+    assert!(find(&lift(&sphere(), 0.0)).is_empty());
+}
+
 #[test]
 fn deterministic_across_thread_counts() {
     let once = |threads| {

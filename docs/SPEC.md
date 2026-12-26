@@ -121,7 +121,7 @@ Let `W` = diamond width, `A` = diamond angle, `H = W·tan(A)`, `R` = height-to-w
 1. **Grid.** Square XY grid of pitch `W/2`, rotated by `rotate_angle`, one grid per part. Nodes at `(i·W/2, j·W/2, k·H/2)` where `i+j+k` is even. Edges join nodes that differ by ±1 in `k` and ±1 in exactly one of `i`, `j`. This yields crossed diamonds in the XZ and YZ planes.
 2. **Columns.** Vertical bars join `(i,j,k)` to `(i,j,k+2)` where `i` and `j` are both even, giving a column pitch of `W`.
 3. **Occupied cells.** Start from cells under the anchors. Remove any strut whose capsule (radius + clearance) hits the part.
-4. **Tips to nodes.** Each anchor gets a head (3.3), then one branch to a node below it. The branch is at most 45° from vertical, at most 10 mm long, and collision-free. Up to 6 tips per node. No reachable node: use a bar support for that anchor.
+4. **Tips to nodes.** Each anchor gets a head (3.3), then one branch to a node below it. The branch is at most 45° from vertical, at most 10 mm long, and collision-free. Up to 6 tips per node, 16 where contacts are dense. No reachable node: use a bar support for that anchor.
 5. **Widening.** Going down, after every `R` diamonds of height add one ring, `W` wide, around the footprint, up to `max_extend` rings beyond the part's projection.
 6. **Simplify.** Level 1 keeps all struts. Level 2 removes interior diagonals in the lower half. Level 3 also removes every second interior column in the lower two thirds. Never remove a strut if the load check (4.4) then fails or a node loses its path to the plate.
 7. **Obstacles.** Lattice that cannot reach the plate reroutes sideways through free cells. If that fails, it lands on the part only when `allow_part_landing` is on.
@@ -173,7 +173,7 @@ Validation: `tip_diameter < tip_base_diameter <= strut_diameter`; `diamond_angle
 
 ### 3.5 Automatic choice
 
-`auto` picks lattice when a region has at least 12 anchors and its lowest anchor is at least `H` above the base; otherwise bar/tree. The user can force either one. **[choice]**
+`auto` builds lattice when at least 12 anchors are at least `H` above the base; lower anchors get bar/tree. The user can force either one; forcing lattice raises the lift until one cell fits. **[choice]**
 
 ### 3.6 Regions and manual edits
 
@@ -193,7 +193,7 @@ Work on slices at the real layer height, on a grid of max(printer pixel, 0.05 mm
 2. **Local minimum:** a mesh vertex or flat patch lower than all its neighbours. It gets one anchor at the exact low point, so slicing resolution cannot miss it.
 3. **Overhang:** the area of layer `i` outside layer `i-1` grown by `layer_height / tan(critical_angle)`. Cross-check with face normals.
 4. **Peninsula:** an overhang patch wider than 2 mm attached on one side. Support it like an island. PrusaSlicer's source has the same concept and default width [18].
-5. **Suction cup:** an empty region enclosed by the part in layer `i`, sealed above, with no opening. Warn, and add it to the load.
+5. **Suction cup:** an empty region enclosed by the part in layer `i`, sealed above, with no opening. Warn. Adding it to the load is later.
 
 Islands under 0.04 mm² are listed as "ignored, tiny" and not supported. Lychee also advises against supporting islands smaller than a light tip [16].
 
@@ -212,7 +212,7 @@ Survey of what others do:
 
 1. Seed anchors in this order: manual, local minima, islands, region borders, region interiors.
 2. Islands: one anchor at the centre of mass if the longest axis is up to 1.65 mm; two up to 6.5 mm; beyond that, sample the medial axis of thin parts and the border plus interior of thick parts. Both lengths come from notes in PrusaSlicer's source for a 0.4 mm head [18]. If the centre of mass is outside the shape, use the deepest interior point.
-3. Interiors: deterministic Poisson-disc sampling. Spacing = `anchor_distance`, times 1.0 for flat faces rising to 1.5 at the critical angle. Use `lowest_anchor_distance` within `reinforce_height` of the part's lowest point and of each island's lowest point.
+3. Interiors: deterministic Poisson-disc sampling. Spacing = `anchor_distance`, times 1.0 for flat faces rising to 1.5 at the critical angle. Use `lowest_anchor_distance` within `reinforce_height` (straight-line distance) of the tip the part starts on. Borders are edges sharper than 30°.
 4. Project anchors onto the mesh, reject any whose head collides, and try 8 nearby positions within half the spacing before reporting failure.
 5. **Load pass:** walk layers from the plate up. For every connected body in the layer, compute demand and capacity (4.4). Where capacity is short, add anchors at the point of lowest coverage, then raise tip diameter by up to 1.5 times, then report the layer as at risk. Maximum 10 rounds.
 6. **Prune:** remove automatic overhang anchors, highest first, while spacing, island and load rules still hold.
@@ -451,7 +451,7 @@ pub fn slice(scene: &Scene, printer: &Printer, resin: &Resin, opts: &SliceOption
 - Errors use one `thiserror` enum. Library code does not panic on bad input files.
 - Import limits: 2 GB per file, 50 million triangles, 4 GB uncompressed for 3MF.
 
-**MCP:** stdio by default. Tools: `import_model`, `inspect_scene`, `transform`, `orient`, `arrange`, `hollow`, `add_drain_hole`, `split_plan`, `split_apply`, `generate_supports`, `edit_supports`, `slice`, `check_islands`, `list_profiles`, `export`. File access only inside directories given by `--allow-dir`, or, without it, one private default projects folder in the user data directory (created on first use, mode 0700 on Unix; `--allow-dir` replaces it). Paths are checked after resolving symlinks and `..`; the folders in use are logged at startup (Leon, Telegram, 2026-12-26). No overwrite without `overwrite: true`. Logs go to stderr, since stdout carries the protocol.
+**MCP:** stdio by default. Tools: `import_model`, `inspect_scene`, `transform`, `orient`, `arrange`, `hollow`, `add_drain_hole`, `split_plan`, `split_apply`, `generate_supports`, `edit_supports`, `slice`, `check_islands`, `list_profiles`, `export`, `save_project`, `open_project`. File access only inside directories given by `--allow-dir`, or, without it, one private default projects folder in the user data directory (created on first use, mode 0700 on Unix; `--allow-dir` replaces it). Paths are checked after resolving symlinks and `..`; the folders in use are logged at startup (Leon, Telegram, 2026-12-26). No overwrite without `overwrite: true`. Logs go to stderr, since stdout carries the protocol.
 
 **GUI flow:** Import, Prepare, Support, Slice, Export, as five steps in one window. Basic view shows the printer, resin and light/medium/heavy; the rest sits under Advanced. Show plain-language warnings for out of bounds, islands, suction cups and at-risk layers, with a button that jumps to the problem.
 

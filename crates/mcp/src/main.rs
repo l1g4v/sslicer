@@ -24,7 +24,7 @@ use sslicer_core::prep::history::History;
 use sslicer_core::prep::hollow::{DrainHole, HollowOptions};
 use sslicer_core::prep::split::{PegOptions, SplitOptions, SplitPlan};
 use sslicer_core::prep::volume;
-use sslicer_core::project::{Item, Project, Sliced};
+use sslicer_core::project::{EXTENSION, Item, Project, Setup, Sliced};
 use sslicer_core::support::{self, Region, SupportParams, geom};
 use sslicer_core::{Device, JobCtx, Mesh, Printer, Resin, SliceOptions, Transform, profile};
 use tokio::sync::Mutex;
@@ -310,6 +310,27 @@ struct ExportArgs {
     plate: usize,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SaveArgs {
+    /// File ending in .sslicer; relative paths start in the first allowed folder.
+    path: String,
+    /// Replace an existing file.
+    #[serde(default)]
+    overwrite: bool,
+    /// Printer profile id to remember for the desktop app.
+    printer: Option<String>,
+    /// Resin profile name to remember for the desktop app.
+    resin: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct OpenArgs {
+    /// A .sslicer file; relative paths start in the first allowed folder.
+    path: String,
+}
+
 fn find_printer(id: &str) -> Outcome<Printer> {
     let all = profile::printers();
     let ids: Vec<_> = all.iter().map(|p| p.id.clone()).collect();
@@ -396,6 +417,19 @@ fn islands_json(islands: &[(u32, support::Island)]) -> Value {
             "layer": i.layer,
             "position_mm": mm(i.pos),
             "area_mm2": i.area_mm2,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn cups_json(cups: &[(u32, support::Cup)]) -> Value {
+    json!({
+        "count": cups.len(),
+        "first": cups.iter().take(MAX_LISTED).map(|(part, c)| json!({
+            "part": part,
+            "layer": c.layer,
+            "position_mm": mm(c.pos),
+            "area_mm2": c.area_mm2,
+            "traps_resin": c.sealed,
         })).collect::<Vec<_>>(),
     })
 }
@@ -835,7 +869,8 @@ impl Server {
         .await
     }
 
-    /// Slice a plate and check every layer for islands. Follow with export.
+    /// Slice a plate and check every layer for islands and suction cups (hollows
+    /// that need a drain hole). Follow with export.
     #[tool]
     async fn slice(
         &self,
@@ -878,6 +913,7 @@ impl Server {
                 "device": s.stats.backend.description(),
                 "slicing_seconds": s.stats.duration.as_secs_f32(),
                 "islands": islands_json(&s.islands),
+                "suction_cups": cups_json(&s.cups),
                 "export_formats": s.printer.formats.iter()
                     .map(|f| f.extension()).collect::<Vec<_>>(),
                 "note": "Profiles and files are untested on real printers.",
@@ -967,6 +1003,60 @@ impl Server {
             let bytes = std::fs::metadata(&shown).map(|m| m.len()).unwrap_or(0);
             json!({ "path": shown, "format": format, "bytes": bytes })
         }))
+    }
+
+    /// Save parts, plates and editable supports to a .sslicer project. The desktop
+    /// app opens it too.
+    #[tool]
+    async fn save_project(
+        &self,
+        Parameters(a): Parameters<SaveArgs>,
+        rc: RequestContext<RoleServer>,
+    ) -> ToolResult {
+        let target = || {
+            let path = self.sandbox.write(&a.path, a.overwrite)?;
+            if !(path.extension()).is_some_and(|e| e.eq_ignore_ascii_case(EXTENSION)) {
+                return Err(format!("the file name must end in .{EXTENSION}"));
+            }
+            let setup = Setup {
+                printer: (a.printer.as_deref())
+                    .map(|p| find_printer(p).map(|p| p.id))
+                    .transpose()?,
+                resin: (a.resin.as_deref())
+                    .map(|r| find_resin(Some(r)))
+                    .transpose()?,
+            };
+            Ok((path, setup))
+        };
+        let (path, setup) = match target() {
+            Ok(t) => t,
+            Err(e) => return reply(Err(e)),
+        };
+        let project = self.state.lock().await.project.clone();
+        let done = blocking(&rc, move |_| {
+            project.save(&setup, &path, a.overwrite).map_err(text)?;
+            Ok(json!({ "path": path.display().to_string() }))
+        });
+        reply(done.await)
+    }
+
+    /// Open a .sslicer project. It replaces the current scene; undo brings that back.
+    #[tool]
+    async fn open_project(
+        &self,
+        Parameters(a): Parameters<OpenArgs>,
+        rc: RequestContext<RoleServer>,
+    ) -> ToolResult {
+        let path = match self.sandbox.read(&a.path) {
+            Ok(path) => path,
+            Err(e) => return reply(Err(e)),
+        };
+        self.edit(&rc, move |p| {
+            let (project, setup) = Project::open(&path).map_err(text)?;
+            *p = project;
+            Ok(json!({ "printer": setup.printer, "resin": setup.resin.map(|r| r.name) }))
+        })
+        .await
     }
 
     /// Remove a part from the project.

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use common::serde::SliceDeserializer;
 use sslicer_core::prep::history::History;
 use sslicer_core::prep::split::SplitOptions;
-use sslicer_core::project::Project;
+use sslicer_core::project::{Project, Setup};
 use sslicer_core::slice::{Device, JobCtx, SliceOptions};
 use sslicer_core::support::{SupportParams, geom};
 use sslicer_core::{Error, Mesh, Printer, Resin, Transform, cube, export_stl, profile};
@@ -193,4 +193,67 @@ fn oversized_part_splits_onto_several_plates() {
     assert!(plates >= 2);
     assert!(project.items.iter().all(|i| !i.out_of_bounds(&printer)));
     assert!((0..plates).all(|p| project.on_plate(p).count() > 0));
+}
+
+#[test]
+fn saved_project_opens_the_same() {
+    let dir = dir("save");
+    let file = dir.join("job.sslicer");
+    let mut project = Project::default();
+    let a = project.add("table \"A\"", table(), 0);
+    let b = project.add("cube", cube(5.0), 1);
+    project.move_by(b, 12.0, -3.0).unwrap();
+    project
+        .generate_supports(a, SupportParams::default())
+        .unwrap();
+    let mut set = project
+        .get(a)
+        .unwrap()
+        .supports
+        .as_ref()
+        .unwrap()
+        .set
+        .clone();
+    let gone = set.anchors[0].id;
+    set.delete(gone);
+    project.set_supports(a, set).unwrap();
+    let setup = Setup {
+        printer: Some(printer().id),
+        resin: Some(resin()),
+    };
+
+    project.save(&setup, &file, false).unwrap();
+    assert!(project.save(&setup, &file, false).is_err(), "replaced");
+    let (opened, back) = Project::open(&file).unwrap();
+    assert_eq!(back, setup);
+    assert_eq!(opened.items.len(), 2);
+    for (old, new) in project.items.iter().zip(&opened.items) {
+        assert_eq!(
+            (old.id, &old.name, old.plate),
+            (new.id, &new.name, new.plate)
+        );
+        assert_eq!(old.mesh.triangles, new.mesh.triangles);
+        let near = |(p, q): (&glam::Vec3, &glam::Vec3)| p.distance(*q) < 1e-4;
+        assert!(old.mesh.vertices.iter().zip(&new.mesh.vertices).all(near));
+    }
+    let sets = [&project, &opened].map(|p| &p.get(a).unwrap().supports.as_ref().unwrap().set);
+    assert_eq!(sets[0], sets[1]);
+    // New parts do not reuse an id.
+    let mut opened = opened;
+    assert!(opened.add("new", cube(1.0), 0) > b);
+
+    // Damaged files are errors, not crashes.
+    let good = std::fs::read(&file).unwrap();
+    let bad = dir.join("bad.sslicer");
+    for cut in [0, 10, good.len() / 2, good.len() - 1] {
+        std::fs::write(&bad, &good[..cut]).unwrap();
+        assert!(Project::open(&bad).is_err(), "cut at {cut}");
+    }
+    for at in (0..good.len()).step_by(good.len() / 60) {
+        let mut bytes = good.clone();
+        bytes[at] ^= 0xff;
+        std::fs::write(&bad, &bytes).unwrap();
+        let _ = Project::open(&bad);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

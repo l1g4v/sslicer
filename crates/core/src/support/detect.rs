@@ -99,7 +99,17 @@ impl Raster {
     }
 
     /// Streams the layers from Z=0 upwards with their connected components.
-    pub fn for_each_layer(&self, meshes: &[Mesh], mut f: impl FnMut(&LayerComps)) {
+    pub fn for_each_layer(&self, meshes: &[Mesh], f: impl FnMut(&LayerComps)) {
+        self.walk(meshes, false, f);
+    }
+
+    /// The same for the empty space. Component 0 is always the outside: the
+    /// raster has an empty margin.
+    pub fn for_each_gap(&self, meshes: &[Mesh], f: impl FnMut(&LayerComps)) {
+        self.walk(meshes, true, f);
+    }
+
+    fn walk(&self, meshes: &[Mesh], empty: bool, mut f: impl FnMut(&LayerComps)) {
         let top = meshes
             .iter()
             .filter_map(Mesh::bounds)
@@ -130,7 +140,10 @@ impl Raster {
                     if !segs.is_empty() {
                         rasterize_layer(&segs, &self.grid, 1, &mut grey);
                     }
-                    self.label(k, &grey)
+                    if empty {
+                        grey.iter_mut().for_each(|g| *g = !*g);
+                    }
+                    self.label(k, &grey, !empty)
                 })
                 .collect();
             for mut layer in layers {
@@ -150,8 +163,10 @@ impl Raster {
         }
     }
 
-    /// 8-connected components, numbered in scan order; `below` is left empty.
-    fn label(&self, k: u32, mask: &[u8]) -> LayerComps {
+    /// Connected components, numbered in scan order; `below` is left empty.
+    /// Solid joins over corners (`diagonal`), so gaps must not.
+    fn label(&self, k: u32, mask: &[u8], diagonal: bool) -> LayerComps {
+        let reach = usize::from(diagonal);
         fn root(set: &mut [usize], mut i: usize) -> usize {
             while set[i] != i {
                 set[i] = set[set[i]];
@@ -179,12 +194,12 @@ impl Raster {
                 let id = runs.len();
                 runs.push((start, end));
                 set.push(id);
-                // Skip runs above that end before this one, diagonals included.
-                while above < row_start && runs[above].1 + width < start {
+                // Skip runs above that end before this one.
+                while above < row_start && runs[above].1 + width + reach <= start {
                     above += 1;
                 }
                 let mut a = above;
-                while a < row_start && runs[a].0 + width <= end {
+                while a < row_start && runs[a].0 + width < end + reach {
                     let (p, q) = (root(&mut set, a), root(&mut set, id));
                     // The lowest index wins, which keeps scan order.
                     set[p.max(q)] = p.min(q);

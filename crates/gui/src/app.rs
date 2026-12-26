@@ -12,7 +12,7 @@ use sslicer_core::prep::history::History;
 use sslicer_core::prep::hollow::HollowOptions;
 use sslicer_core::prep::orient::Orientation;
 use sslicer_core::prep::split::SplitPlan;
-use sslicer_core::project::{Item, Project, Sliced};
+use sslicer_core::project::{EXTENSION, Item, Project, Setup, Sliced};
 use sslicer_core::support::{Preset, SupportParams, SupportSet};
 use sslicer_core::{Device, JobCtx, Mesh, Printer, Resin, SliceOptions, profile};
 
@@ -125,6 +125,14 @@ pub struct App {
     pub export_path: String,
     pub overwrite: bool,
 
+    /// Where the project was last saved or opened.
+    pub project_path: Option<PathBuf>,
+    /// Changed since then.
+    unsaved: bool,
+    /// The window was asked to close with unsaved work.
+    ask_quit: bool,
+    quit_after_save: bool,
+
     pub job: Option<Job>,
     /// Files waiting for the current import to finish.
     queue: Vec<PathBuf>,
@@ -187,6 +195,10 @@ impl App {
             import_path: String::new(),
             export_path: String::new(),
             overwrite: false,
+            project_path: None,
+            unsaved: false,
+            ask_quit: false,
+            quit_after_save: false,
             job: None,
             queue: Vec::new(),
             notice: None,
@@ -244,6 +256,7 @@ impl App {
 
     /// Drops everything derived from the old project.
     fn changed(&mut self) {
+        self.unsaved = true;
         self.info = self
             .project
             .items
@@ -384,6 +397,7 @@ impl App {
         if let Some(job) = self.job.take() {
             job.ctx.cancel();
             self.queue.clear();
+            self.quit_after_save = false;
             self.notice = Some(Notice::Info(format!("Cancelled: {}.", job.label)));
         }
     }
@@ -405,6 +419,7 @@ impl App {
             Ok(done) => done(self),
             Err(e) => {
                 self.queue.clear();
+                self.quit_after_save = false;
                 self.notice = Some(Notice::Error(sentence(&e)));
             }
         }
@@ -420,6 +435,10 @@ impl App {
             return;
         }
         let path = self.queue.remove(0);
+        if (path.extension()).is_some_and(|e| e.eq_ignore_ascii_case(EXTENSION)) {
+            self.open_project(ui, path);
+            return;
+        }
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let (label, plate) = (format!("Opening {name}"), self.plate);
         self.spawn_edit(
@@ -440,12 +459,126 @@ impl App {
         );
     }
 
+    /// Replaces the current project; undo brings the old one back.
+    fn open_project(&mut self, ui: &Context, path: PathBuf) {
+        self.spawn(ui, "Opening project", move |_| {
+            let (project, setup) = Project::open(&path)?;
+            Ok(Box::new(move |app: &mut App| {
+                app.commit(project);
+                app.show_plate(0);
+                app.unsaved = false;
+                app.step = app.step.max_import();
+                if let Some(id) = setup.printer {
+                    match app.printers.iter().find(|p| p.id == id).cloned() {
+                        Some(p) => app.set_printer(p),
+                        None => {
+                            app.notice = Some(Notice::Info(format!(
+                                "The printer profile \"{id}\" is not installed. Pick a printer."
+                            )));
+                        }
+                    }
+                }
+                if let Some(resin) = setup.resin {
+                    app.resin = resin;
+                }
+                app.project_path = Some(path);
+            }))
+        });
+    }
+
+    /// Saves to the known file, or asks for one.
+    pub fn save_project(&mut self, ui: &Context, choose: bool) {
+        if self.job.is_some() || self.project.items.is_empty() {
+            return;
+        }
+        if self.draft.is_some() {
+            self.quit_after_save = false;
+            self.notice = Some(Notice::Info(
+                "Apply or discard the support edits first.".into(),
+            ));
+            return;
+        }
+        let known = self.project_path.clone();
+        let project = self.project.clone();
+        let setup = Setup {
+            printer: Some(self.printer.id.clone()),
+            resin: Some(self.resin.clone()),
+        };
+        let ctx = ui.clone();
+        self.spawn(ui, "Saving project", move |_| {
+            let mut overwrite = true;
+            let path = match known {
+                Some(p) if !choose => p,
+                _ => {
+                    let mut dialog = rfd::AsyncFileDialog::new()
+                        .add_filter("sslicer project", &[EXTENSION])
+                        .set_file_name(format!("project.{EXTENSION}"));
+                    if let Some(dir) = known.as_deref().and_then(|p| p.parent()) {
+                        dialog = dialog.set_directory(dir);
+                    }
+                    let Some(picked) = pollster::block_on(dialog.save_file()) else {
+                        return Ok(Box::new(|app: &mut App| app.quit_after_save = false));
+                    };
+                    // The dialog asked about replacing the name it showed, no other.
+                    let path = picked.path().with_extension(EXTENSION);
+                    overwrite = path == picked.path();
+                    path
+                }
+            };
+            project.save(&setup, &path, overwrite)?;
+            Ok(Box::new(move |app: &mut App| {
+                app.unsaved = false;
+                app.notice = Some(Notice::Info(format!("Saved {}", path.display())));
+                app.project_path = Some(path);
+                if std::mem::take(&mut app.quit_after_save) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }))
+        });
+    }
+
+    /// Asks before the window closes over unsaved work.
+    fn closing(&mut self, ctx: &Context) {
+        let work = (self.unsaved || self.draft.is_some()) && !self.project.items.is_empty();
+        if work && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.ask_quit = true;
+        }
+        if !self.ask_quit {
+            return;
+        }
+        let modal = egui::Modal::new(egui::Id::unique("quit")).show(ctx, |ui| {
+            ui.heading("Save the project before closing?");
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Save and close").clicked() {
+                    self.ask_quit = false;
+                    self.quit_after_save = true;
+                    self.save_project(ctx, false);
+                }
+                if ui.button("Close without saving").clicked() {
+                    (self.ask_quit, self.unsaved, self.draft) = (false, false, None);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                if ui.button("Keep working").clicked() {
+                    self.ask_quit = false;
+                }
+            });
+        });
+        if modal.should_close() {
+            self.ask_quit = false;
+        }
+    }
+
     pub fn open_dialog(&mut self, ui: &Context) {
         // The dialog blocks its own thread, not the window. macOS only allows the
         // async kind off the main thread.
         self.spawn(ui, "Choosing files", |_| {
             let dialog = rfd::AsyncFileDialog::new()
-                .add_filter("3D models", &["stl", "obj", "3mf", "STL", "OBJ", "3MF"])
+                .add_filter(
+                    "Models and projects",
+                    &["stl", "obj", "3mf", "STL", "OBJ", "3MF", EXTENSION],
+                )
                 .pick_files();
             let files = pollster::block_on(dialog).unwrap_or_default();
             Ok(Box::new(move |app: &mut App| {
@@ -698,6 +831,12 @@ impl App {
         if self.job.is_some() {
             return;
         }
+        if pressed(ctrl | Modifiers::SHIFT, Key::S) {
+            self.save_project(ui, true);
+        }
+        if pressed(ctrl, Key::S) {
+            self.save_project(ui, false);
+        }
         if pressed(ctrl, Key::O) {
             self.open_dialog(ui);
         }
@@ -747,6 +886,7 @@ impl App {
         self.side_panel(ui);
         egui::CentralPanel::no_frame().show(ui, |ui| self.main_area(ui));
         self.help(&ctx);
+        self.closing(&ctx);
     }
 }
 
@@ -910,6 +1050,44 @@ mod tests {
         click(&mut h, "Replace the existing file");
         click(&mut h, "Save print file");
         assert!(matches!(h.state().notice, Some(Notice::Info(_))));
+
+        // Save, change, open again.
+        let saved = dir.join("ball.sslicer");
+        h.state_mut().project_path = Some(saved.clone());
+        click(&mut h, "Save project");
+        assert!(!h.state().unsaved && saved.is_file());
+        h.state_mut().edit(|p| {
+            let id = p.items[0].id;
+            p.remove(id)
+        });
+        assert!(h.state().unsaved && h.state().project.items.is_empty());
+        let ctx = h.ctx.clone();
+        h.state_mut().import(&ctx, vec![saved]);
+        wait(&mut h);
+        if let Some(Notice::Error(e)) = &h.state().notice {
+            panic!("{e}");
+        }
+        let opened = h.state().item().unwrap().supports.clone().unwrap();
+        assert_eq!(opened.set.anchors.len(), contacts - 1);
+        assert!(!h.state().unsaved);
+        assert_eq!(h.state().resin.layer_height, 0.1);
+        h.state_mut().step = Step::Slice;
+        h.run_steps(2);
+        click(&mut h, "Slice this plate");
+
+        // Closing asks only when there is something to lose.
+        let ask_close = |h: &mut Harness<'_, App>| {
+            let root = h.input_mut().viewports.entry(egui::ViewportId::ROOT);
+            root.or_default().events.push(egui::ViewportEvent::Close);
+            h.run_steps(1);
+            h.state().ask_quit
+        };
+        assert!(!ask_close(&mut h));
+        h.state_mut().unsaved = true;
+        assert!(ask_close(&mut h));
+        h.run_steps(3); // The dialog measures itself first.
+        click(&mut h, "Keep working");
+        assert!(!h.state().ask_quit && h.state().unsaved);
 
         // Changing the model makes the slice invalid.
         click(&mut h, "Undo");

@@ -156,6 +156,7 @@ async fn full_workflow() {
     .unwrap();
     assert_eq!(r["layers"], 130);
     assert_eq!(r["islands"]["count"], 0);
+    assert_eq!(r["suction_cups"]["count"], 0);
 
     call(&client, "export", json!({ "path": "table.ctb" }))
         .await
@@ -180,6 +181,22 @@ async fn full_workflow() {
     call(&client, "export", json!({ "path": "plate.stl" }))
         .await
         .unwrap();
+
+    let save = json!({ "path": "job.sslicer", "printer": printer });
+    call(&client, "save_project", save.clone()).await.unwrap();
+    assert!(call(&client, "save_project", save).await.is_err());
+    let wrong = call(&client, "save_project", json!({ "path": "job.txt" })).await;
+    assert!(wrong.is_err());
+    call(&client, "remove_part", json!({ "part": 1 }))
+        .await
+        .unwrap();
+    let r = call(&client, "open_project", json!({ "path": "job.sslicer" }))
+        .await
+        .unwrap();
+    assert_eq!(r["result"]["printer"], printer);
+    assert_eq!(r["scene"]["parts"][0]["supports"]["anchors"], anchors);
+    let not_a_project = call(&client, "open_project", json!({ "path": "table.stl" })).await;
+    assert!(not_a_project.is_err());
 
     call(&client, "undo", json!({})).await.unwrap();
     client.cancel().await.unwrap();
@@ -293,8 +310,10 @@ async fn assert_confined(client: &Client, base: &Path, work: &Path) {
 
     let before = std::fs::read(&outside).unwrap();
     for path in reads {
-        let r = call(client, "import_model", json!({ "path": path })).await;
-        assert!(r.is_err(), "read {path}");
+        for tool in ["import_model", "open_project"] {
+            let r = call(client, tool, json!({ "path": path })).await;
+            assert!(r.is_err(), "{tool} read {path}");
+        }
     }
     for path in writes {
         let r = call(client, "export", json!({ "path": path, "overwrite": true })).await;

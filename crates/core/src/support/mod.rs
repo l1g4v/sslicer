@@ -160,6 +160,24 @@ impl SupportSet {
         }
     }
 
+    /// Checks parameters and anchors, e.g. of a set read from a file.
+    pub fn validate(&self) -> Result<(), String> {
+        self.params.validate()?;
+        let mut ids: Vec<u32> = self.anchors.iter().map(|a| a.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.len() != self.anchors.len() || ids.last().is_some_and(|&i| i >= self.next_id) {
+            return Err("support ids are not unique".into());
+        }
+        let tips = self.anchors.iter().filter_map(|a| a.tip_diameter);
+        if !(self.anchors.iter()).all(|a| a.pos.abs().max_element() <= 1e4 && a.pos.is_finite())
+            || !tips.into_iter().all(|d| (0.01..=10.0).contains(&d))
+        {
+            return Err("a support position or width is out of range".into());
+        }
+        Ok(())
+    }
+
     /// Automatic placement over the whole part.
     pub fn generate(part: &Mesh, params: SupportParams) -> Result<SupportSet, String> {
         let mut set = SupportSet::new(params);
@@ -604,6 +622,17 @@ fn load_walk(
     out
 }
 
+/// The cell nearest the centroid, which may lie outside a bent region.
+fn middle(raster: &Raster, cells: &[u32]) -> Vec2 {
+    let at = || cells.iter().map(|&c| raster.pos(c));
+    let mean = at().sum::<Vec2>() / cells.len() as f32;
+    at().min_by(|a, b| {
+        a.distance_squared(mean)
+            .total_cmp(&b.distance_squared(mean))
+    })
+    .unwrap_or(mean)
+}
+
 /// Regions of the union of `meshes` that start in mid-air, lowest first, and the
 /// number of ignored ones under [`TINY_ISLAND_MM2`].
 pub fn find_islands(meshes: &[Mesh], cell_mm: f32, layer_height: f32) -> (Vec<Island>, usize) {
@@ -621,15 +650,7 @@ pub fn find_islands(meshes: &[Mesh], cell_mm: f32, layer_height: f32) -> (Vec<Is
                 tiny += 1;
                 continue;
             }
-            // The cell nearest the centroid, which may lie outside a bent island.
-            let at = || comp.cells.iter().map(|&c| raster.pos(c));
-            let mean = at().sum::<Vec2>() / comp.cells.len() as f32;
-            let c = at()
-                .min_by(|a, b| {
-                    a.distance_squared(mean)
-                        .total_cmp(&b.distance_squared(mean))
-                })
-                .unwrap_or(mean);
+            let c = middle(&raster, &comp.cells);
             islands.push(Island {
                 layer: layer.k,
                 pos: c.extend((layer.k as f32 + 0.5) * raster.lh),
@@ -638,6 +659,115 @@ pub fn find_islands(meshes: &[Mesh], cell_mm: f32, layer_height: f32) -> (Vec<Is
         }
     });
     (islands, tiny)
+}
+
+/// A hollow that opens only towards the film. It pulls a vacuum on every lift
+/// and can tear the part or the film.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cup {
+    /// Layer where the hollow starts, which is where a vent helps most.
+    pub layer: u32,
+    /// A point in the hollow at that layer.
+    pub pos: Vec3,
+    /// Largest closed cross-section.
+    pub area_mm2: f32,
+    /// It never opens, so liquid resin stays inside.
+    pub sealed: bool,
+}
+
+/// Cups smaller than this are not worth a warning.
+const MIN_CUP_MM2: f32 = 10.0;
+const MIN_CUP_HEIGHT_MM: f32 = 0.5;
+
+/// Suction cups in the union of `meshes`, lowest first. The plate closes what
+/// stands on it.
+pub fn find_cups(meshes: &[Mesh], layer_height: f32) -> Vec<Cup> {
+    #[derive(Clone, Copy)]
+    struct Space {
+        open: bool,
+        /// First layer and a place in it.
+        first: (u32, Vec2),
+        last: u32,
+        /// Cells of the largest closed cross-section.
+        peak: usize,
+    }
+    fn root(up: &mut [usize], mut i: usize) -> usize {
+        while up[i] != i {
+            up[i] = up[up[i]];
+            i = up[i];
+        }
+        i
+    }
+    // ponytail: vents narrower than 0.2 mm count as closed; resin barely flows there.
+    let Some(raster) = Raster::new(meshes, 0.2, layer_height) else {
+        return Vec::new();
+    };
+    // Spaces that touch between layers share a root in `up`.
+    let (mut up, mut spaces): (Vec<usize>, Vec<Space>) = Default::default();
+    let mut prev: Vec<usize> = Vec::new();
+    let mut top = 0;
+    raster.for_each_gap(meshes, |layer| {
+        top = layer.k;
+        let mut cur = Vec::with_capacity(layer.comps.len());
+        for (i, comp) in layer.comps.iter().enumerate() {
+            let id = up.len();
+            up.push(id);
+            let starts = i != 0 && comp.below.is_empty();
+            spaces.push(Space {
+                open: i == 0,
+                first: (
+                    layer.k,
+                    if starts {
+                        middle(&raster, &comp.cells)
+                    } else {
+                        Vec2::ZERO // Replaced by the space below.
+                    },
+                ),
+                last: layer.k,
+                peak: 0,
+            });
+            for &b in &comp.below {
+                let old = root(&mut up, prev[b as usize - 1]);
+                let new = root(&mut up, id);
+                if old != new {
+                    up[new] = old;
+                    let from = spaces[new];
+                    let to = &mut spaces[old];
+                    to.open |= from.open;
+                    if from.first.0 < to.first.0 {
+                        to.first = from.first;
+                    }
+                    to.last = layer.k;
+                    to.peak = to.peak.max(from.peak);
+                }
+            }
+            cur.push(id);
+        }
+        // Only now is it known which spaces are open at this layer.
+        for (comp, &id) in layer.comps.iter().zip(&cur) {
+            let s = &mut spaces[root(&mut up, id)];
+            if !s.open {
+                s.peak = s.peak.max(comp.cells.len());
+            }
+        }
+        prev = cur;
+    });
+    let mut cups: Vec<Cup> = (0..up.len())
+        .filter(|&i| up[i] == i)
+        .map(|i| spaces[i])
+        .filter(|s| {
+            s.peak as f32 * raster.cell_area() >= MIN_CUP_MM2
+                && (s.last + 1 - s.first.0) as f32 * raster.lh >= MIN_CUP_HEIGHT_MM
+        })
+        .map(|s| Cup {
+            layer: s.first.0,
+            pos: (s.first.1).extend((s.first.0 as f32 + 0.5) * raster.lh),
+            area_mm2: s.peak as f32 * raster.cell_area(),
+            sealed: !s.open && s.last < top,
+        })
+        .collect();
+    cups.sort_by_key(|c| c.layer);
+    cups
 }
 
 /// Re-slices part plus supports and checks islands, minima, collisions and load.

@@ -101,6 +101,14 @@ impl App {
                     if ui.button("Help").on_hover_text("F1").clicked() {
                         self.show_help = !self.show_help;
                     }
+                    let can_save = self.job.is_none() && !self.project.items.is_empty();
+                    if ui
+                        .add_enabled(can_save, Button::new("Save project"))
+                        .on_hover_text("Ctrl+S, or Ctrl+Shift+S for another file")
+                        .clicked()
+                    {
+                        self.save_project(&ui.ctx().clone(), false);
+                    }
                     ui.add_enabled_ui(self.job.is_none(), |ui| {
                         if ui.button("Redo").on_hover_text("Ctrl+Shift+Z").clicked() {
                             self.redo();
@@ -299,7 +307,10 @@ impl App {
 
     fn import_step(&mut self, ui: &mut Ui, ctx: &Context) {
         heading(ui, "Open a model");
-        ui.label("STL, OBJ or 3MF, in millimetres. You can also drop files on the window.");
+        ui.label(
+            "STL, OBJ or 3MF in millimetres, or a saved project. You can also drop files on the \
+             window.",
+        );
         if primary(ui, true, "Choose files").clicked() {
             self.open_dialog(ctx);
         }
@@ -663,8 +674,16 @@ impl App {
         }
         ui.horizontal(|ui| {
             for (mode, name, what) in [
-                (Mode::Auto, "Auto", "Lattice where there is room, tree elsewhere"),
-                (Mode::Lattice, "Lattice", "Stiff scaffold of crossed diamonds"),
+                (
+                    Mode::Auto,
+                    "Auto",
+                    "Lattice where there is room, tree elsewhere",
+                ),
+                (
+                    Mode::Lattice,
+                    "Lattice",
+                    "Stiff scaffold of crossed diamonds",
+                ),
                 (Mode::Tree, "Tree", "Bars that merge on the way down"),
                 (Mode::Bar, "Bars", "One braced bar per contact"),
             ] {
@@ -1110,6 +1129,7 @@ impl App {
             Part(u32),
             Spot(Vec3),
             Layer(usize),
+            Cup(usize, Vec3),
         }
         let mut list: Vec<(String, Option<Go>)> = Vec::new();
         for item in self.project.on_plate(self.plate) {
@@ -1193,6 +1213,24 @@ impl App {
                 Some(Go::Layer(first.layer as usize)),
             ));
         }
+        if let Some(s) = &self.sliced
+            && self.step >= Step::Slice
+        {
+            for (_, c) in &s.cups {
+                let what = if c.sealed {
+                    "A closed hollow traps liquid resin"
+                } else {
+                    "A hollow open only to the film acts as a suction cup"
+                };
+                list.push((
+                    format!(
+                        "{what} ({:.0} mm²). Add a drain hole at its lowest end.",
+                        c.area_mm2
+                    ),
+                    Some(Go::Cup(c.layer as usize, c.pos)),
+                ));
+            }
+        }
         let _ = ctx;
         if list.is_empty() {
             return;
@@ -1223,6 +1261,7 @@ impl App {
                 self.camera.pitch = -0.25;
             }
             Some(Go::Layer(n)) => self.show_layer_problem(n),
+            Some(Go::Cup(n, p)) => self.show_layer_at(n, p),
             None => {}
         }
     }
@@ -1232,12 +1271,17 @@ impl App {
         if let Some(s) = &self.sliced
             && let Some((_, i)) = s.islands.iter().find(|(_, i)| i.layer as usize == n)
         {
-            self.layer_view = layer::View {
-                center: [i.pos.x, i.pos.y],
-                scale: 0.04,
-            };
-            self.camera.focus(i.pos, 20.0);
+            self.show_layer_at(n, i.pos);
         }
+    }
+
+    fn show_layer_at(&mut self, n: usize, p: Vec3) {
+        self.layer = n;
+        self.layer_view = layer::View {
+            center: [p.x, p.y],
+            scale: 0.04,
+        };
+        self.camera.focus(p, 20.0);
     }
 
     pub fn main_area(&mut self, ui: &mut Ui) {
@@ -1402,7 +1446,11 @@ impl App {
                 .striped(true)
                 .show(ui, |ui| {
                     for (key, what) in [
-                        ("Ctrl+O", "Open models"),
+                        ("Ctrl+O", "Open models or a project"),
+                        (
+                            "Ctrl+S, Ctrl+Shift+S",
+                            "Save the project, save it elsewhere",
+                        ),
                         ("Ctrl+1 to Ctrl+5", "Go to a step"),
                         ("Ctrl+Z, Ctrl+Shift+Z", "Undo, redo"),
                         ("Ctrl+D, Delete", "Duplicate, remove the part"),

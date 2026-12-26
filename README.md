@@ -19,13 +19,13 @@ This makes three programs in `target/release`: `sslicer-gui`, `sslicer-mcp` and 
 ## Quick start
 
 1. Run `sslicer-gui`, or `sslicer-gui model.stl`. Pick your printer and resin at the top left.
-2. **Import**: choose files or drop them on the window.
+2. **Import**: choose models or a saved project, or drop them on the window.
 3. **Prepare**: move, rotate, scale, repair, hollow. If a part is too big, "Split into pieces" previews the cuts first.
-4. **Support**: generate supports. Click the part to add one, drag a dot to move it, press Delete to remove it, then "Apply edits".
-5. **Slice**: check the layers. Areas that start in mid-air are circled in red and listed under "Check these".
+4. **Support**: pick Auto, Lattice, Tree or Bars and generate. Click the part to add one, drag a dot to move it, press Delete to remove it, then "Apply edits".
+5. **Slice**: check the layers. Areas that start in mid-air are circled in red. They and hollows that would act as suction cups are listed under "Check these".
 6. **Export**: save the print file.
 
-Press F1 for keys and mouse controls. Undo is Ctrl+Z.
+Press F1 for keys and mouse controls. Undo is Ctrl+Z. Ctrl+S saves the project (`.sslicer`): parts, plates, editable supports, printer and resin.
 
 The same from a terminal:
 
@@ -69,9 +69,9 @@ On Linux and macOS its mode is set to 0700. `--allow-dir DIR` **replaces** the d
 
 ### Tools
 
-`list_profiles`, `import_model`, `inspect_scene`, `transform`, `orient`, `arrange`, `repair`, `hollow`, `add_drain_hole`, `split_plan`, `split_apply`, `generate_supports`, `edit_supports`, `check_islands`, `slice`, `export`, `remove_part`, `undo`.
+`list_profiles`, `import_model`, `inspect_scene`, `transform`, `orient`, `arrange`, `repair`, `hollow`, `add_drain_hole`, `split_plan`, `split_apply`, `generate_supports`, `edit_supports`, `check_islands`, `slice`, `export`, `save_project`, `open_project`, `remove_part`, `undo`.
 
-The scene lives in memory and is lost when the server stops.
+The scene lives in memory and is lost when the server stops, unless `save_project` was called. The desktop app opens the same files.
 
 ## Formats and printers
 
@@ -102,10 +102,9 @@ The desktop app needs a graphics driver to open its window. The command line and
 
 - Nothing has been printed, and no printer has loaded these files.
 - The app was checked on Linux in a virtual display. The system file dialogs, dropping files, and real Windows, macOS or Wayland desktops were not.
-- Projects cannot be saved. Export the plate as STL to keep supports; they become part of the mesh.
 - Cancel stops slicing and saving right away. Other steps finish in the background and their result is dropped.
-- Suction cups are not detected. Hollow parts need drain holes that you check yourself.
-- Automatic supports use more contacts than the targets in the spec. See [docs/SUPPORTS.md](docs/SUPPORTS.md).
+- Suction cups are reported, not fixed, and do not add to the support load. Vents under 0.2 mm count as closed.
+- Automatic supports were tuned with a load model, not with prints. See [docs/SUPPORTS.md](docs/SUPPORTS.md).
 - Self-intersecting meshes are not detected. Splitting a 200,000-triangle part takes about 33 s. See [docs/MODEL_PREP.md](docs/MODEL_PREP.md).
 - Anycubic formats are not supported.
 
