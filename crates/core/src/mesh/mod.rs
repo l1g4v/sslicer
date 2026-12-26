@@ -4,6 +4,7 @@
 //! list; orientation convention is counter-clockwise when viewed from outside
 //! (right-hand rule for the face normal).
 
+pub mod export;
 pub mod import;
 pub mod primitives;
 
@@ -115,7 +116,12 @@ impl Mesh {
     pub fn transformed(&self, t: &crate::scene::Transform) -> Mesh {
         Mesh {
             vertices: self.vertices.iter().map(|v| t.apply_point(*v)).collect(),
-            triangles: self.triangles.clone(),
+            // A mirroring transform would turn the mesh inside out.
+            triangles: if t.matrix().matrix3.determinant() < 0.0 {
+                self.triangles.iter().map(|&[a, b, c]| [a, c, b]).collect()
+            } else {
+                self.triangles.clone()
+            },
         }
     }
 }

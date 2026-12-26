@@ -42,6 +42,8 @@ nalgebra = { version = "0.34.1", features = ["serde-serialize"] }
 rand = "0.10"
 png = "0.18"
 zip = { version = "9", default-features = false }
+# Booleans, plane split, hull, iso-surfacing
+manifold3d = "0.5"
 # CLI
 clap = { version = "4.6", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png"] }

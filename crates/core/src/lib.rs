@@ -58,6 +58,7 @@
 pub mod error;
 pub mod export;
 pub mod mesh;
+pub mod prep;
 pub mod profile;
 pub mod scene;
 pub mod slice;
@@ -66,6 +67,7 @@ pub mod support;
 // Convenience re-exports of the most used items at the crate root.
 pub use error::{Error, Result};
 pub use mesh::Mesh;
+pub use mesh::export::export_stl;
 pub use mesh::import::{import_3mf, import_obj, import_scene, import_stl};
 pub use mesh::primitives::{cube, hollow_box, uv_sphere};
 pub use profile::{Printer, Resin};

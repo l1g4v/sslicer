@@ -20,6 +20,7 @@ wgpu = { workspace = true }
 rayon = { workspace = true }
 log = { workspace = true }
 pollster = { workspace = true }
+manifold3d = { workspace = true }
 common = { workspace = true }
 ctb_format = { workspace = true }
 goo_format = { workspace = true }
