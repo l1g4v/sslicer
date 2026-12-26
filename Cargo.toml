@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/cli", "vendor/msla/common", "vendor/msla/ctb_format", "vendor/msla/goo_format"]
+members = ["crates/core", "crates/cli", "crates/gui", "crates/mcp", "vendor/msla/common", "vendor/msla/ctb_format", "vendor/msla/goo_format"]
 
 [workspace.package]
 version = "0.1.0"
@@ -44,6 +44,14 @@ png = "0.18"
 zip = { version = "9", default-features = false }
 # Booleans, plane split, hull, iso-surfacing
 manifold3d = "0.5"
+# MCP server
+rmcp = { version = "3.17", features = ["transport-io"] }
+schemars = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+# GUI
+eframe = "0.38"
+rfd = "0.18"
 # CLI
 clap = { version = "4.6", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png"] }

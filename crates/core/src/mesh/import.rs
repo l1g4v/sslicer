@@ -59,7 +59,11 @@ pub fn import_stl(path: impl AsRef<Path>) -> Result<Mesh> {
 pub fn import_obj(path: impl AsRef<Path>) -> Result<Scene> {
     let path = path.as_ref();
     check_file(path)?;
-    let (models, _materials) = tobj::load_obj(path, &tobj::GPU_LOAD_OPTIONS).map_err(|e| {
+    // Materials are not used, and a file must not make us open the paths it names.
+    let no_materials = |_: &Path| Ok(Default::default());
+    let mut reader = std::io::BufReader::new(open(path)?);
+    let loaded = tobj::load_obj_buf(&mut reader, &tobj::GPU_LOAD_OPTIONS, no_materials);
+    let (models, _materials) = loaded.map_err(|e| {
         Error::io(
             path.display().to_string(),
             std::io::Error::other(e.to_string()),
