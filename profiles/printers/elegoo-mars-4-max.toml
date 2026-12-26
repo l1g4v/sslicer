@@ -1,0 +1,11 @@
+# Source: UVtools v7.2.4 (4eb2869) "PrusaSlicer/printer/Elegoo Mars 4 Max.ini" (AGPL-3.0, see NOTICE):
+# resolution, volume, mirror and format. film = "fep" is an assumption for the load model only.
+# UNTESTED ON HARDWARE.
+id = "elegoo-mars-4-max"
+name = "Elegoo Mars 4 Max"
+px = [5760, 3600]
+volume_mm = [195.84, 122.4, 150.0]
+mirror = [true, false]
+rotate90 = false
+formats = ["goo"]
+film = "fep"

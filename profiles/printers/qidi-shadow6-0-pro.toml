@@ -1,0 +1,12 @@
+# Source: UVtools v7.2.4 (4eb2869) "PrusaSlicer/printer/QIDI Shadow6.0 Pro.ini" (AGPL-3.0, see NOTICE):
+# resolution, volume, mirror and format. film = "fep" is an assumption for the load model only.
+# UVtools lists CTB v3; sslicer writes a v4 file, unconfirmed on this machine.
+# UNTESTED ON HARDWARE.
+id = "qidi-shadow6-0-pro"
+name = "QIDI Shadow6.0 Pro"
+px = [1440, 2560]
+volume_mm = [74.52, 132.48, 150.0]
+mirror = [true, false]
+rotate90 = false
+formats = ["ctb"]
+film = "fep"

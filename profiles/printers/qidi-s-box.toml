@@ -1,0 +1,12 @@
+# Source: UVtools v7.2.4 (4eb2869) "PrusaSlicer/printer/QIDI S-Box.ini" (AGPL-3.0, see NOTICE):
+# resolution, volume, mirror and format. film = "fep" is an assumption for the load model only.
+# UVtools lists CTB v3; sslicer writes a v4 file, unconfirmed on this machine.
+# UNTESTED ON HARDWARE.
+id = "qidi-s-box"
+name = "QIDI S-Box"
+px = [1600, 2560]
+volume_mm = [135.36, 216.576, 200.0]
+mirror = [true, false]
+rotate90 = false
+formats = ["ctb"]
+film = "fep"

@@ -38,7 +38,7 @@ The layout carries a CBD Technology notice forbidding reverse engineering and de
 
 ## Printer profiles
 
-`profiles/printers/*.toml`; each file cites its source.
+`profiles/printers/*.toml`, all built in by `crates/core/build.rs`; each file cites its source (see also `NOTICE`). Plain-CTB machines that UVtools lists as v3 get a v4 file; that is unconfirmed.
 
 ## Checks
 

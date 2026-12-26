@@ -1,0 +1,12 @@
+# Source: UVtools v7.2.4 (4eb2869) "PrusaSlicer/printer/Phrozen Sonic Mighty Revo.ini" (AGPL-3.0, see NOTICE):
+# resolution, volume, mirror and format. film = "fep" is an assumption for the load model only.
+# Non-square pixels: 16.8 x 24.8 um (panel property per UVtools).
+# UNTESTED ON HARDWARE.
+id = "phrozen-sonic-mighty-revo"
+name = "Phrozen Sonic Mighty Revo"
+px = [13320, 5120]
+volume_mm = [223.776, 126.976, 235.0]
+mirror = [true, false]
+rotate90 = false
+formats = ["ctbencrypted"]
+film = "fep"
