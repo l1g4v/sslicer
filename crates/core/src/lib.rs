@@ -61,6 +61,7 @@ pub mod mesh;
 pub mod profile;
 pub mod scene;
 pub mod slice;
+pub mod support;
 
 // Convenience re-exports of the most used items at the crate root.
 pub use error::{Error, Result};

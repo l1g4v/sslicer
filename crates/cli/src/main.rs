@@ -13,7 +13,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use image::GrayImage;
 
 use sslicer_core::slice::{Device, JobCtx, SliceOptions};
-use sslicer_core::{Printer, Resin, Scene, SliceGrid, import_scene};
+use sslicer_core::support::{self, Mode, Preset, SupportParams, SupportSet, geom};
+use sslicer_core::{Mesh, Printer, Resin, Scene, SliceGrid, import_scene};
 use sslicer_core::{export, profile};
 
 /// Command-line interface.
@@ -84,6 +85,42 @@ enum Command {
         /// Replace an existing output file.
         #[arg(long)]
         overwrite: bool,
+    },
+
+    /// Generate supports and write the lifted part plus supports as STL.
+    Support {
+        /// Model file: `.stl`, `.obj` or `.3mf`.
+        model: PathBuf,
+        /// Output STL.
+        #[arg(long, short, default_value = "supported.stl")]
+        out: PathBuf,
+        /// light, medium or heavy.
+        #[arg(long, default_value = "medium", value_parser = parse_preset)]
+        preset: Preset,
+        /// Support script (TOML) overriding the preset.
+        #[arg(long, conflicts_with = "preset")]
+        params: Option<PathBuf>,
+        /// auto, lattice, tree, bar or grid.
+        #[arg(long, value_parser = parse_mode)]
+        mode: Option<Mode>,
+        /// Height of the part's lowest point above the plate, mm.
+        #[arg(long)]
+        lift: Option<f32>,
+        /// Allow supports to land on the part when the plate is unreachable.
+        #[arg(long)]
+        allow_landing: bool,
+        /// Resume an edited support document instead of generating.
+        #[arg(long)]
+        load: Option<PathBuf>,
+        /// Save the support document (anchors + params) as TOML.
+        #[arg(long)]
+        save: Option<PathBuf>,
+        /// Write only the supports, without the part.
+        #[arg(long)]
+        supports_only: bool,
+        /// Printer profile (selects the film's peel stress).
+        #[arg(long, default_value = "generic-4k")]
+        printer: String,
     },
 
     /// List the built-in printer and resin profiles.
@@ -163,7 +200,124 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
             Ok(())
         }
+        Command::Support {
+            model,
+            out,
+            preset,
+            params,
+            mode,
+            lift,
+            allow_landing,
+            load,
+            save,
+            supports_only,
+            printer,
+        } => {
+            let mut part = Mesh::default();
+            for (_, m) in import_scene(&model)?.world_meshes() {
+                geom::append(&mut part, &m);
+            }
+            let loaded = load
+                .map(|f| -> Result<SupportSet, Box<dyn std::error::Error>> {
+                    Ok(toml::from_str(&std::fs::read_to_string(f)?)?)
+                })
+                .transpose()?;
+            let mut p = match (&loaded, params) {
+                (Some(set), _) => set.params.clone(),
+                (None, Some(f)) => toml::from_str(&std::fs::read_to_string(f)?)?,
+                (None, None) => SupportParams::preset(preset).with_film(find_printer(&printer)?.film),
+            };
+            p.mode = mode.unwrap_or(p.mode);
+            p.allow_part_landing |= allow_landing;
+            p.z_lift_mm = lift.unwrap_or(p.z_lift_mm);
+            let part = support::lift(&part, p.z_lift_mm);
+            let set = match loaded {
+                Some(mut set) => {
+                    set.params = p;
+                    set
+                }
+                None => SupportSet::generate(&part, p)?,
+            };
+            let supports = set.build(&part);
+            let report = support::validate(&part, &set, &supports);
+            let mut mesh = supports.mesh.clone();
+            if !supports_only {
+                geom::append(&mut mesh, &part);
+            }
+            write_stl(&out, &mesh)?;
+            if let Some(f) = save {
+                std::fs::write(f, toml::to_string(&set)?)?;
+            }
+            print_report(&report, supports.lattice);
+            println!("wrote {}", out.display());
+            Ok(())
+        }
         Command::Profiles => cmd_profiles(),
+    }
+}
+
+fn parse_preset(s: &str) -> Result<Preset, String> {
+    match s {
+        "light" => Ok(Preset::Light),
+        "medium" => Ok(Preset::Medium),
+        "heavy" => Ok(Preset::Heavy),
+        _ => Err("expected light, medium or heavy".into()),
+    }
+}
+
+fn parse_mode(s: &str) -> Result<Mode, String> {
+    match s {
+        "auto" => Ok(Mode::Auto),
+        "lattice" => Ok(Mode::Lattice),
+        "tree" => Ok(Mode::Tree),
+        "bar" => Ok(Mode::Bar),
+        "grid" => Ok(Mode::Grid),
+        _ => Err("expected auto, lattice, tree, bar or grid".into()),
+    }
+}
+
+fn write_stl(path: &Path, mesh: &Mesh) -> std::io::Result<()> {
+    let faces: Vec<stl_io::Triangle> = mesh
+        .triangles
+        .iter()
+        .map(|t| {
+            let v = t.map(|i| mesh.vertices[i as usize]);
+            let n = (v[1] - v[0]).cross(v[2] - v[0]).normalize_or_zero();
+            stl_io::Triangle {
+                normal: stl_io::Normal::new(n.to_array()),
+                vertices: v.map(|p| stl_io::Vertex::new(p.to_array())),
+            }
+        })
+        .collect();
+    let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
+    stl_io::write_stl(&mut file, faces.iter())?;
+    std::io::Write::flush(&mut file)
+}
+
+fn print_report(r: &support::Report, lattice: bool) {
+    println!(
+        "{} anchors ({}), support volume {:.1} mm³",
+        r.anchor_count,
+        if lattice { "lattice" } else { "bar/tree" },
+        r.support_volume_mm3
+    );
+    println!(
+        "unsupported islands {}, unsupported minima {}, weak layers {}, unrouted {}, collisions {}, tiny islands ignored {}",
+        r.islands.len(),
+        r.unsupported_minima.len(),
+        r.weak_layers.len(),
+        r.unrouted.len(),
+        r.collisions.len(),
+        r.tiny_islands
+    );
+    for i in &r.islands {
+        println!("  island: layer {} at {:.2} ({:.2} mm²)", i.layer, i.pos, i.area_mm2);
+    }
+    for u in &r.unrouted {
+        println!("  unrouted anchor {} at {:.2}", u.id, u.pos);
+    }
+    for (layer, demand, capacity) in &r.weak_layers {
+        println!("  weak layer {layer}: needs {demand:.2} N, holds {capacity:.2} N");
     }
 }
 

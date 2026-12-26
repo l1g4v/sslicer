@@ -1,0 +1,207 @@
+//! Support parameters and the Light / Medium / Heavy presets (spec 3.3).
+
+use serde::{Deserialize, Serialize};
+
+use crate::profile::Film;
+
+/// Support size preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Preset {
+    Light,
+    #[default]
+    Medium,
+    Heavy,
+}
+
+/// Which structure carries the tips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Lattice for large high regions, tree otherwise (spec 3.5).
+    #[default]
+    Auto,
+    /// Tango "smart support": crossed-diamond scaffold.
+    Lattice,
+    /// Merged bar supports.
+    Tree,
+    /// One shaft per tip, braced (Tango "bar support").
+    Bar,
+    /// Comparison baseline: 2 mm grid, plain bars, no bracing, no load pass.
+    Grid,
+}
+
+/// Bracing pattern between bar shafts (names from Tango, meanings inferred).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Cross {
+    #[default]
+    Mst,
+    Min2,
+    Border,
+    Off,
+}
+
+/// A "support script": every editable number. Lengths in mm, angles in degrees.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SupportParams {
+    pub mode: Mode,
+    pub cross: Cross,
+    pub critical_angle_deg: f32,
+    pub anchor_distance_mm: f32,
+    pub border_anchor_distance_mm: f32,
+    pub lowest_anchor_distance_mm: f32,
+    pub reinforce_height_mm: f32,
+    pub tip_diameter_mm: f32,
+    pub tip_depth_mm: f32,
+    pub tip_length_mm: f32,
+    pub tip_base_diameter_mm: f32,
+    /// 0 = no contact ball.
+    pub ball_diameter_mm: f32,
+    pub strut_diameter_mm: f32,
+    pub strut_sides: u32,
+    pub diamond_width_mm: f32,
+    pub diamond_angle_deg: f32,
+    pub height_width_ratio: u32,
+    pub max_extend: u32,
+    pub simplify_level: u32,
+    pub foot_height_mm: f32,
+    pub foot_radius_mm: f32,
+    pub base_height_mm: f32,
+    pub base_offset_mm: f32,
+    pub base_slot_angle_deg: f32,
+    pub z_lift_mm: f32,
+    pub clearance_mm: f32,
+    pub allow_part_landing: bool,
+    /// Peel stress of the film, kPa.
+    pub sigma_film_kpa: f32,
+    /// Tip holding stress, MPa.
+    pub tau_tip_mpa: f32,
+    pub safety_factor: f32,
+    /// Detection slice height and raster cell.
+    pub layer_height_mm: f32,
+    pub cell_mm: f32,
+}
+
+impl Default for SupportParams {
+    fn default() -> Self {
+        SupportParams::preset(Preset::Medium)
+    }
+}
+
+impl SupportParams {
+    pub fn preset(p: Preset) -> Self {
+        let medium = SupportParams {
+            mode: Mode::Auto,
+            cross: Cross::Mst,
+            critical_angle_deg: 45.0,
+            anchor_distance_mm: 2.0,
+            border_anchor_distance_mm: 1.5,
+            lowest_anchor_distance_mm: 1.0,
+            reinforce_height_mm: 2.5,
+            tip_diameter_mm: 0.30,
+            tip_depth_mm: 0.15,
+            tip_length_mm: 2.0,
+            tip_base_diameter_mm: 0.8,
+            ball_diameter_mm: 0.0,
+            strut_diameter_mm: 1.0,
+            strut_sides: 12,
+            diamond_width_mm: 10.0,
+            diamond_angle_deg: 45.0,
+            height_width_ratio: 4,
+            max_extend: 1,
+            simplify_level: 2,
+            foot_height_mm: 0.5,
+            foot_radius_mm: 1.5,
+            base_height_mm: 1.0,
+            base_offset_mm: 2.0,
+            base_slot_angle_deg: 45.0,
+            z_lift_mm: 5.0,
+            clearance_mm: 0.5,
+            allow_part_landing: false,
+            sigma_film_kpa: 25.0,
+            tau_tip_mpa: 4.0,
+            safety_factor: 1.0,
+            layer_height_mm: 0.05,
+            cell_mm: 0.05,
+        };
+        match p {
+            Preset::Medium => medium,
+            Preset::Light => SupportParams {
+                anchor_distance_mm: 1.5,
+                border_anchor_distance_mm: 1.2,
+                reinforce_height_mm: 2.0,
+                tip_diameter_mm: 0.20,
+                tip_depth_mm: 0.10,
+                tip_length_mm: 1.5,
+                tip_base_diameter_mm: 0.6,
+                strut_diameter_mm: 0.8,
+                diamond_width_mm: 8.0,
+                max_extend: 0,
+                simplify_level: 3,
+                foot_radius_mm: 1.0,
+                base_height_mm: 0.8,
+                ..medium
+            },
+            Preset::Heavy => SupportParams {
+                reinforce_height_mm: 3.0,
+                tip_diameter_mm: 0.40,
+                tip_depth_mm: 0.20,
+                tip_length_mm: 2.5,
+                tip_base_diameter_mm: 1.0,
+                ball_diameter_mm: 0.6,
+                strut_diameter_mm: 1.4,
+                height_width_ratio: 3,
+                max_extend: 2,
+                simplify_level: 1,
+                foot_height_mm: 0.8,
+                foot_radius_mm: 2.0,
+                base_height_mm: 1.5,
+                base_offset_mm: 3.0,
+                z_lift_mm: 6.0,
+                ..medium
+            },
+        }
+    }
+
+    /// Sets the film-dependent peel stress (pessimistic end of the spec band).
+    pub fn with_film(mut self, film: Film) -> Self {
+        self.sigma_film_kpa = match film {
+            Film::Fep => 25.0,
+            Film::Acf => 20.0,
+        };
+        self
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let positive = [
+            ("anchor_distance_mm", self.anchor_distance_mm),
+            ("border_anchor_distance_mm", self.border_anchor_distance_mm),
+            ("lowest_anchor_distance_mm", self.lowest_anchor_distance_mm),
+            ("tip_diameter_mm", self.tip_diameter_mm),
+            ("tip_length_mm", self.tip_length_mm),
+            ("diamond_width_mm", self.diamond_width_mm),
+            ("layer_height_mm", self.layer_height_mm),
+            ("cell_mm", self.cell_mm),
+            ("tau_tip_mpa", self.tau_tip_mpa),
+        ];
+        for (name, v) in positive {
+            if !(v.is_finite() && v > 0.0) {
+                return Err(format!("{name} must be above 0"));
+            }
+        }
+        if !(self.tip_diameter_mm < self.tip_base_diameter_mm
+            && self.tip_base_diameter_mm <= self.strut_diameter_mm)
+        {
+            return Err("need tip_diameter < tip_base_diameter <= strut_diameter".into());
+        }
+        if !(30.0..=80.0).contains(&self.diamond_angle_deg) {
+            return Err("diamond_angle_deg must be 30..=80".into());
+        }
+        if !(3..=64).contains(&self.strut_sides) || self.height_width_ratio == 0 {
+            return Err("strut_sides must be 3..=64 and height_width_ratio above 0".into());
+        }
+        Ok(())
+    }
+}
