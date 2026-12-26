@@ -1,0 +1,21 @@
+sslicer third-party notices
+===========================
+
+Vendored code: see vendor/msla/NOTICE (mslicer format crates, GPL-3.0-only).
+
+Printer profiles (profiles/printers/*.toml)
+-------------------------------------------
+Each file cites its own source in its header.
+
+- UVtools, https://github.com/sn4k3/UVtools, AGPL-3.0.
+  v7.2.4 (commit 4eb28698), PrusaSlicer/printer/*.ini, and v7.0.0
+  `UVtoolsCmd print-machines`: resolution, build volume, mirroring and file
+  format. Changes: converted to TOML; only these values were taken.
+- mslicer printer compatibility page,
+  https://mslicer.com/docs/printer-compatibility (project license
+  GPL-3.0-only): format choice for some machines.
+- Breadslicer issue 751, https://github.com/breadslicer-app/breadslicer/issues/751:
+  format preference for the Elegoo Mars 5 Ultra.
+
+Printer and brand names are trademarks of their owners, used only to identify
+the machines. No profile has been tested on hardware.

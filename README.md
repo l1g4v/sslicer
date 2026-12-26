@@ -77,14 +77,18 @@ The scene lives in memory and is lost when the server stops.
 
 Import: STL, OBJ, 3MF. Export: the formats below, or STL.
 
-| Printer | Print file |
+62 built-in profiles (`sslicer profiles` lists them), none tested on hardware:
+
+| Brand | Print file |
 |---|---|
-| Elegoo Mars 2 Pro | `.ctb` v4 |
-| Elegoo Mars 5 Ultra, Saturn 4 Ultra 16K | `.goo`, `.ctb` v5 encrypted |
-| Elegoo Saturn 3 Ultra | `.goo` |
-| Elegoo Saturn 2, Phrozen Sonic Mighty 8K | `.ctb` v5 encrypted |
+| Elegoo Mars, Saturn, Jupiter | `.goo`, `.ctb` or `.ctb` v5 encrypted, by model |
+| Phrozen (Sonic, Mini, Mega, Mighty, Shuffle 16), EPAX | `.ctb`, `.ctb` v5 encrypted or `.goo` |
+| Creality LD, Peopoly Phenom, QIDI | `.ctb` v4 |
+| Nova3D Whale3 Pro | `.ctb` v5 encrypted |
 | Prusa SL1 / SL1S SPEED | `.sl1` / `.sl1s` |
 | Generic 4K / 8K (placeholders, edit before use) | `.goo`, `.ctb` v4 |
+
+Profiles hold the screen, volume, mirroring and format only; exposure comes from the resin profile. Anycubic and Creality Halot are not supported: their file formats are not written yet.
 
 UVtools 7.0.0 read sample files of each format correctly. Details: [docs/EXPORT.md](docs/EXPORT.md).
 

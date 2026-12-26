@@ -318,18 +318,20 @@ Anycubic binary files carry a version number, and each model accepts only some: 
 
 ### 6.2 Which format per printer
 
-| Printer | Pixels | Volume mm | UVtools format | Use |
-|---|---|---|---|---|
-| Elegoo Mars 5 Ultra | 8520×4320 | 153.36×77.76×165 | encrypted `.ctb` | **`.goo`**: a Breadslicer tester with this printer asks for `.goo` first [27]; mslicer lists it as verified [25] |
-| Elegoo Saturn 4 Ultra 16K | 15120×6230 | 211.68×118.37×220 | encrypted `.ctb` | `.goo`, else `.ctb` v5; mslicer lists it as verified [25] |
-| Elegoo Saturn 3 Ultra | 11520×5120 | 218.88×122.88×260 | `.goo` | `.goo`; mslicer verified [25] |
-| Elegoo Mars 2 Pro | 1620×2560 | 82.62×130.56×160 | `.ctb` v4 | `.ctb` v4; mslicer verified with its "legacy" export [25] |
-| Elegoo Saturn 2 | 7680×4320 | 218.88×123.12×250 | encrypted `.ctb` | `.ctb` v5 |
-| Phrozen Sonic Mighty 8K | 7680×4320 | 218.88×123.12×235 | encrypted `.ctb` | `.ctb` v5 |
-| Prusa SL1 | 1440×2560 | 68.04×120.96×150 | `.sl1` | `.sl1` |
-| Prusa SL1S SPEED | 1620×2560 | 81×128×150 | `.sl1s` | `.sl1s` |
+The list is the directory [`profiles/printers/`](../profiles/printers), one TOML file per machine; every file there is built in (`crates/core/build.rs`). Each header cites its source, mostly the UVtools v7.2.4 printer files [19]. A profile lists allowed formats in order, plus mirror and orientation flags; do not hard-code any of this in a writer. No profile is tested on hardware.
 
-Sizes are from the UVtools profiles [19]. All eight set X mirroring on. A profile lists allowed formats in order, plus mirror and orientation flags; do not hard-code any of this in a writer.
+| UVtools format | Profile format |
+|---|---|
+| `GOO` V3.0 | `goo` |
+| `ENCRYPTED.CTB` | `ctbencrypted` |
+| `CTB` v3 or v4 | `ctb` (always a v4 file, unconfirmed on v3 machines, see 6.4) |
+| Prusa SL1 / SL1S | `sl1` / `sl1s` |
+
+Where a machine is known to prefer another format, the profile says why: Mars 5 Ultra takes `.goo` first (a Breadslicer tester asks for it [27], mslicer lists it as verified [25]), then `.ctb` v5; Saturn 4 Ultra 16K likewise.
+
+Not included, because we cannot write their format: Anycubic (all), Creality Halot and CT series (`.cxdlp`), most Nova3D (`.cws`), Elegoo Jupiter 2 (`.goo` V5.1), UniFormation GKtwo (CTB with its own magic number) and GKone (`.jxs`), and the other ZIP, SVGX, FDG, LGS, PHZ and OSF machines.
+
+Some panels have non-square pixels (Saturn 3 and 4 series, Sonic Mighty Revo); `crates/core/tests/profiles.rs` lists them and fails on any other profile whose X and Y pitch differ by more than 5 %.
 
 ### 6.3 Encrypted CTB: legal note
 

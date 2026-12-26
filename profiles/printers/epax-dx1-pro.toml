@@ -1,0 +1,11 @@
+# Source: UVtools v7.2.4 (4eb2869) "PrusaSlicer/printer/EPAX DX1 PRO.ini" (AGPL-3.0, see NOTICE):
+# resolution, volume, mirror and format. film = "fep" is an assumption for the load model only.
+# UNTESTED ON HARDWARE.
+id = "epax-dx1-pro"
+name = "EPAX DX1 PRO"
+px = [4098, 2560]
+volume_mm = [143.43, 89.6, 155.0]
+mirror = [true, false]
+rotate90 = false
+formats = ["ctbencrypted"]
+film = "fep"

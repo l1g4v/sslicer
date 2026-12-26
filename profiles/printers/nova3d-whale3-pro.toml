@@ -1,0 +1,11 @@
+# Source: UVtools v7.2.4 (4eb2869) "PrusaSlicer/printer/Nova3D Whale3 Pro.ini" (AGPL-3.0, see NOTICE):
+# resolution, volume, mirror and format. film = "fep" is an assumption for the load model only.
+# UNTESTED ON HARDWARE.
+id = "nova3d-whale3-pro"
+name = "Nova3D Whale3 Pro"
+px = [7680, 4320]
+volume_mm = [228.096, 128.304, 260.0]
+mirror = [false, true]
+rotate90 = false
+formats = ["ctbencrypted"]
+film = "fep"

@@ -1,0 +1,12 @@
+# Source: UVtools v7.2.4 (4eb2869) "PrusaSlicer/printer/Elegoo Saturn 4.ini" (AGPL-3.0, see NOTICE):
+# resolution, volume, mirror and format. film = "fep" is an assumption for the load model only.
+# Non-square pixels: 19.0 x 24.0 um (panel property per UVtools).
+# UNTESTED ON HARDWARE.
+id = "elegoo-saturn-4"
+name = "Elegoo Saturn 4"
+px = [11520, 5120]
+volume_mm = [218.88, 122.88, 220.0]
+mirror = [true, false]
+rotate90 = false
+formats = ["goo"]
+film = "fep"

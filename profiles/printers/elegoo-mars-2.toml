@@ -1,0 +1,12 @@
+# Source: UVtools v7.2.4 (4eb2869) "PrusaSlicer/printer/Elegoo Mars 2.ini" (AGPL-3.0, see NOTICE):
+# resolution, volume, mirror and format. film = "fep" is an assumption for the load model only.
+# UVtools lists CTB v4.
+# UNTESTED ON HARDWARE.
+id = "elegoo-mars-2"
+name = "Elegoo Mars 2"
+px = [1620, 2560]
+volume_mm = [82.62, 130.56, 150.0]
+mirror = [true, false]
+rotate90 = false
+formats = ["ctb"]
+film = "fep"
