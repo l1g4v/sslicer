@@ -14,10 +14,10 @@ pub fn cube(size: f32) -> Mesh {
     let h = size / 2.0;
     // Bottom face at z=0, top at z=size. Vertices CCW seen from outside.
     let vertices = vec![
-        Vec3::new(-h, -h, 0.0),  // 0 bottom-left-front  (bottom face)
-        Vec3::new(h, -h, 0.0),   // 1 bottom-right-front
-        Vec3::new(h, h, 0.0),    // 2 top-right-front (of bottom face)
-        Vec3::new(-h, h, 0.0),   // 3 top-left-front (of bottom face)
+        Vec3::new(-h, -h, 0.0), // 0 bottom-left-front  (bottom face)
+        Vec3::new(h, -h, 0.0),  // 1 bottom-right-front
+        Vec3::new(h, h, 0.0),   // 2 top-right-front (of bottom face)
+        Vec3::new(-h, h, 0.0),  // 3 top-left-front (of bottom face)
         Vec3::new(-h, -h, size), // 4 bottom-left-back (top face)
         Vec3::new(h, -h, size),  // 5
         Vec3::new(h, h, size),   // 6
@@ -80,7 +80,7 @@ pub fn uv_sphere(radius: f32, segments: usize, rings: usize) -> Mesh {
     for seg in 0..segments {
         let a = 1 + seg;
         let b = 1 + (seg + 1) % segments;
-        triangles.push([0, b, a]);
+        triangles.push([0, a, b]);
     }
     // Middle quads as two triangles each.
     for ring in 1..rings - 1 {
@@ -91,8 +91,8 @@ pub fn uv_sphere(radius: f32, segments: usize, rings: usize) -> Mesh {
             let b = ring_start + (seg + 1) % segments;
             let c = next_start + (seg + 1) % segments;
             let d = next_start + seg;
-            triangles.push([a, b, c]);
-            triangles.push([a, c, d]);
+            triangles.push([a, c, b]);
+            triangles.push([a, d, c]);
         }
     }
     // Bottom cap fan.
@@ -100,14 +100,13 @@ pub fn uv_sphere(radius: f32, segments: usize, rings: usize) -> Mesh {
     for seg in 0..segments {
         let a = last_ring_start + seg;
         let b = last_ring_start + (seg + 1) % segments;
-        triangles.push([bottom_pole, a, b]);
+        triangles.push([bottom_pole, b, a]);
     }
     Mesh::new(
         vertices,
         triangles
             .into_iter()
-            // Built clockwise above; reverse to face outward.
-            .map(|t| [t[0] as u32, t[2] as u32, t[1] as u32])
+            .map(|t| [t[0] as u32, t[1] as u32, t[2] as u32])
             .collect(),
     )
 }
