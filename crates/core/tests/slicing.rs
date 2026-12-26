@@ -8,10 +8,10 @@
 //! GPU tests skip cleanly (and pass) when no wgpu adapter is available, so the
 //! suite is green on machines without a GPU.
 
+use sslicer_core::Error;
 use sslicer_core::profile::{self, Printer, Resin};
 use sslicer_core::scene::Scene;
 use sslicer_core::slice::{Device, JobCtx, SliceOptions, slice};
-use sslicer_core::Error;
 
 /// Per-layer summary: (covered area in mm², mean grey 0-255).
 type Summary = (f32, f32);
@@ -30,17 +30,10 @@ fn slice_summaries(
     let pixel_area = printer.pixel_area_mm2();
     let ctx = JobCtx::new();
     let mut summaries = Vec::new();
-    slice(
-        scene,
-        printer,
-        resin,
-        &opts,
-        &ctx,
-        &mut |layer| {
-            summaries.push((layer.area_mm2(pixel_area), layer.mean_grey()));
-            Ok::<(), Error>(())
-        },
-    )
+    slice(scene, printer, resin, &opts, &ctx, &mut |layer| {
+        summaries.push((layer.area_mm2(pixel_area), layer.mean_grey()));
+        Ok::<(), Error>(())
+    })
     .expect("slicing should succeed");
     summaries
 }
@@ -58,8 +51,7 @@ fn cube_area_matches_analytic() {
     assert!(!summaries.is_empty(), "cube should produce layers");
 
     let expected = 20.0f32 * 20.0; // 400 mm²
-    let mean_area: f32 =
-        summaries.iter().map(|(a, _)| *a).sum::<f32>() / summaries.len() as f32;
+    let mean_area: f32 = summaries.iter().map(|(a, _)| *a).sum::<f32>() / summaries.len() as f32;
     // Rasterisation tolerance: 5% (coverage anti-aliasing is sub-1% accurate;
     // this guards against gross projection/fill mistakes).
     let rel = (mean_area - expected).abs() / expected;
@@ -74,7 +66,10 @@ fn cube_area_matches_analytic() {
 #[test]
 fn sphere_area_matches_analytic() {
     let mut scene = Scene::new();
-    scene.add("sphere", sslicer_core::mesh::primitives::uv_sphere(10.0, 48, 24));
+    scene.add(
+        "sphere",
+        sslicer_core::mesh::primitives::uv_sphere(10.0, 48, 24),
+    );
     let printer = profile::builtin_printers()[0].clone();
     let resin = profile::builtin_resins()[0].clone();
 

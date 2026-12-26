@@ -1,0 +1,12 @@
+# Source: resolution and volume from UVtools 7.0.0 `UVtoolsCmd print-machines` (https://github.com/sn4k3/UVtools);
+# mirror from docs/SPEC.md 6.2; film is an assumption for the load model only.
+# .goo preference: https://github.com/breadslicer-app/breadslicer/issues/751
+# UNTESTED ON HARDWARE.
+id = "elegoo-mars-5-ultra"
+name = "Elegoo Mars 5 Ultra"
+px = [8520, 4320]
+volume_mm = [153.36, 77.76, 165.0]
+mirror = [true, false]
+rotate90 = false
+formats = ["goo", "ctbencrypted"]
+film = "acf"

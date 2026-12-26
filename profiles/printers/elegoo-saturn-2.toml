@@ -1,0 +1,11 @@
+# Source: resolution and volume from UVtools 7.0.0 `UVtoolsCmd print-machines` (https://github.com/sn4k3/UVtools);
+# mirror from docs/SPEC.md 6.2; film is an assumption for the load model only.
+# UNTESTED ON HARDWARE.
+id = "elegoo-saturn-2"
+name = "Elegoo Saturn 2"
+px = [7680, 4320]
+volume_mm = [218.88, 123.12, 250.0]
+mirror = [true, false]
+rotate90 = false
+formats = ["ctbencrypted"]
+film = "fep"

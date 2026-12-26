@@ -1,0 +1,11 @@
+Vendored from mslicer (https://github.com/connorslade/mslicer), commit fbf553f,
+by Connor Slade. License: GPL-3.0-only (see LICENSE). CTB layout work credited upstream to UVtools.
+
+Directories: common/, ctb_format/, goo_format/ (upstream common/, format/ctb_format, format/goo_format).
+
+Changes (2026-12-26, nAURA Labs):
+- Cargo.toml files: removed [[bin]], [[bench]], clap and criterion; marked GPL-3.0-only.
+- Removed bin/, benches/, goo.hexpat, readmes.
+- ctb_format: removed the unused wrapper modules file.rs and format.rs; the encrypted v5
+  module, and aes/cbc/sha2, are behind the `encrypted` feature.
+- Workspace pins `image` 0.25 (upstream pinned =0.25.6).

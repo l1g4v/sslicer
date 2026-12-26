@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand, ValueEnum};
 use image::GrayImage;
 
-use sslicer_core::profile;
 use sslicer_core::slice::{Device, JobCtx, SliceOptions};
-use sslicer_core::{import_scene, Printer, Resin, Scene, SliceGrid};
+use sslicer_core::{Printer, Resin, Scene, SliceGrid, import_scene};
+use sslicer_core::{export, profile};
 
 /// Command-line interface.
 #[derive(Parser)]
@@ -54,6 +54,36 @@ enum Command {
         /// Also run dedicated CPU and GPU passes and report timings.
         #[arg(long)]
         benchmark: bool,
+    },
+
+    /// Slice a model and write a printer file (.goo, .ctb, .sl1, .sl1s).
+    Export {
+        /// Model file: `.stl`, `.obj` or `.3mf`.
+        model: PathBuf,
+
+        /// Output file; the extension selects the format.
+        #[arg(long, short)]
+        out: PathBuf,
+
+        /// Printer profile id (see `sslicer profiles`).
+        #[arg(long)]
+        printer: String,
+
+        /// Resin profile name.
+        #[arg(long, default_value = "Standard 50µm")]
+        resin: String,
+
+        /// Slicing device.
+        #[arg(long, value_enum, default_value = "auto")]
+        device: DeviceArg,
+
+        /// Anti-aliasing: 1, 2, 4 or 8.
+        #[arg(long, default_value = "4")]
+        antialias: u32,
+
+        /// Replace an existing output file.
+        #[arg(long)]
+        overwrite: bool,
     },
 
     /// List the built-in printer and resin profiles.
@@ -98,15 +128,41 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             out,
             antialias,
             benchmark,
-        } => cmd_slice(
-            &model,
+        } => cmd_slice(&model, device, &printer, &resin, &out, antialias, benchmark),
+        Command::Export {
+            model,
+            out,
+            printer,
+            resin,
             device,
-            &printer,
-            &resin,
-            &out,
             antialias,
-            benchmark,
-        ),
+            overwrite,
+        } => {
+            let scene = import_scene(&model)?;
+            let printer = find_printer(&printer)?;
+            let resin = find_resin(&resin)?;
+            let opts = SliceOptions {
+                device: device.to_device(),
+                antialias,
+            };
+            let format = export::format_for_path(&printer, &out)?;
+            let stats = export::export(
+                &scene,
+                &printer,
+                &resin,
+                &opts,
+                &JobCtx::new(),
+                format,
+                &out,
+                overwrite,
+            )?;
+            println!(
+                "wrote {} layers to {} ({format:?}, untested on hardware)",
+                stats.layer_count,
+                out.display()
+            );
+            Ok(())
+        }
         Command::Profiles => cmd_profiles(),
     }
 }
@@ -192,7 +248,10 @@ fn benchmark_passes(
     resin: &Resin,
     antialias: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    println!("\nbenchmark (antialias {antialias}, {} triangles):", scene.total_triangles());
+    println!(
+        "\nbenchmark (antialias {antialias}, {} triangles):",
+        scene.total_triangles()
+    );
     for (label, dev) in [("cpu", Device::Cpu), ("gpu", Device::Gpu)] {
         let opts = SliceOptions {
             device: dev,

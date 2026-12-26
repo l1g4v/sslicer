@@ -78,6 +78,10 @@ pub enum Error {
         reason: String,
     },
 
+    /// An export was refused or failed (bad profile, mismatched layers, ...).
+    #[error("export failed: {0}")]
+    Export(String),
+
     /// A wgpu operation failed during GPU slicing.
     #[error("GPU slicing failed: {0}")]
     Gpu(String),
@@ -99,7 +103,9 @@ pub enum MeshError {
         index: usize,
     },
     /// A triangle references a vertex index that does not exist.
-    #[error("triangle {triangle} references vertex {index}, but the mesh has only {count} vertices")]
+    #[error(
+        "triangle {triangle} references vertex {index}, but the mesh has only {count} vertices"
+    )]
     IndexOutOfBounds {
         /// Index of the offending triangle.
         triangle: usize,

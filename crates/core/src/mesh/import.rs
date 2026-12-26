@@ -9,7 +9,7 @@ use std::path::Path;
 
 use glam::Vec3;
 
-use crate::error::{Error, MeshError, Result, MAX_FILE_SIZE, MAX_TRIANGLES};
+use crate::error::{Error, MAX_FILE_SIZE, MAX_TRIANGLES, MeshError, Result};
 use crate::mesh::Mesh;
 use crate::scene::{Scene, Transform};
 
@@ -48,8 +48,8 @@ pub fn import_stl(path: impl AsRef<Path>) -> Result<Mesh> {
     let path = path.as_ref();
     check_file(path)?;
     let mut file = open(path)?;
-    let indexed = stl_io::read_stl(&mut file)
-        .map_err(|e| Error::io(path.display().to_string(), e))?;
+    let indexed =
+        stl_io::read_stl(&mut file).map_err(|e| Error::io(path.display().to_string(), e))?;
     let mesh = mesh_from_indexed_stl(path, &indexed)?;
     mesh.validate_context(path)?;
     Ok(mesh)
@@ -59,8 +59,12 @@ pub fn import_stl(path: impl AsRef<Path>) -> Result<Mesh> {
 pub fn import_obj(path: impl AsRef<Path>) -> Result<Scene> {
     let path = path.as_ref();
     check_file(path)?;
-    let (models, _materials) = tobj::load_obj(path, &tobj::GPU_LOAD_OPTIONS)
-        .map_err(|e| Error::io(path.display().to_string(), std::io::Error::other(e.to_string())))?;
+    let (models, _materials) = tobj::load_obj(path, &tobj::GPU_LOAD_OPTIONS).map_err(|e| {
+        Error::io(
+            path.display().to_string(),
+            std::io::Error::other(e.to_string()),
+        )
+    })?;
     let mut scene = Scene::new();
     if models.is_empty() {
         return Err(Error::Mesh {
@@ -89,8 +93,12 @@ pub fn import_3mf(path: impl AsRef<Path>) -> Result<Scene> {
     let path = path.as_ref();
     check_file(path)?;
     let file = open(path)?;
-    let models = threemf::read(file)
-        .map_err(|e| Error::io(path.display().to_string(), std::io::Error::other(e.to_string())))?;
+    let models = threemf::read(file).map_err(|e| {
+        Error::io(
+            path.display().to_string(),
+            std::io::Error::other(e.to_string()),
+        )
+    })?;
     let mut scene = Scene::new();
     let path_str = path.display().to_string();
     for model in models.into_iter() {
@@ -106,7 +114,14 @@ pub fn import_3mf(path: impl AsRef<Path>) -> Result<Scene> {
             for obj in &model.resources.object {
                 if obj.mesh.is_some() {
                     let mut mesh = Mesh::default();
-                    resolve_object(obj, Transform::identity(), scale, &by_id, &path_str, &mut mesh)?;
+                    resolve_object(
+                        obj,
+                        Transform::identity(),
+                        scale,
+                        &by_id,
+                        &path_str,
+                        &mut mesh,
+                    )?;
                     mesh.validate_context(path)?;
                     let name = obj
                         .name
@@ -176,19 +191,18 @@ fn resolve_object(
                     },
                 });
             }
-            out.triangles.push([
-                base + t.v1 as u32,
-                base + t.v2 as u32,
-                base + t.v3 as u32,
-            ]);
+            out.triangles
+                .push([base + t.v1 as u32, base + t.v2 as u32, base + t.v3 as u32]);
         }
     }
     if let Some(components) = &obj.components {
         for c in &components.component {
-            let child = by_id.get(&c.objectid).ok_or_else(|| Error::Missing3DfObject {
-                path: path.to_string(),
-                id: c.objectid,
-            })?;
+            let child = by_id
+                .get(&c.objectid)
+                .ok_or_else(|| Error::Missing3DfObject {
+                    path: path.to_string(),
+                    id: c.objectid,
+                })?;
             let ct = c
                 .transform
                 .map(transform_from_3mf)

@@ -406,7 +406,7 @@ Versions, licenses and minimum Rust versions are from crates.io on 2026-12-26 [3
 - For every reused file keep the original header, add `SPDX-License-Identifier`, and add a line to `NOTICE` with project, commit, license and changes.
 - Tango, CHITUBOX and Lychee are proprietary. Use only public behaviour and documents. Do not decompile them or copy assets, and do not use the "V-Support" or "Tango" names in the UI; call it **Lattice support**.
 
-Reused so far: nothing. Planned: the mslicer format crates (GPL-3.0-only) and peel constants from Breadslicer `libs/peel` (Apache-2.0).
+Reused so far: the mslicer format crates in `vendor/msla/` (GPL-3.0-only, see its `NOTICE`). Planned: peel constants from Breadslicer `libs/peel` (Apache-2.0). Export details and limits: `docs/EXPORT.md`.
 
 ## 8. Architecture
 

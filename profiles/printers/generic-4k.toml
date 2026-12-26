@@ -1,0 +1,10 @@
+# Source: placeholder, not a real machine; values are sslicer defaults.
+# UNTESTED ON HARDWARE.
+id = "generic-4k"
+name = "Generic 4K mono (placeholder)"
+px = [3650, 2048]
+volume_mm = [97.2, 54.0, 120.0]
+mirror = [true, false]
+rotate90 = false
+formats = ["goo", "ctb"]
+film = "fep"
