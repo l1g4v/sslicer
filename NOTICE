@@ -19,3 +19,23 @@ Each file cites its own source in its header.
 
 Printer and brand names are trademarks of their owners, used only to identify
 the machines. No profile has been tested on hardware.
+
+Resin profiles (profiles/resins/*.toml)
+---------------------------------------
+Each file names its source (`source`, `source_date` and the header comment).
+Only published setting values were taken, converted to TOML; no prose or files
+were copied. Changes: where a source gives a range, the lower bound is used;
+where it gives a tolerance, the nominal value.
+
+- Elegoo Wiki, "ELEGOO Resin Settings",
+  https://wiki.elegoo.com/en/resin-settings (no licence stated).
+- Anycubic Wiki, resin settings,
+  https://wiki.anycubic.com/en/filament-and-resin/resin-settings (no licence stated).
+- Phrozen resin profile pages, https://phrozen3d.com/en/pages/resin-profile
+  (no licence stated).
+- Siraya Tech user guides, https://siraya.tech (no licence stated).
+- Prusa Research SLA profiles for PrusaSlicer,
+  https://github.com/prusa3d/PrusaSlicer-settings-prusa-sla (commit b049df0c),
+  from PrusaSlicer (AGPL-3.0).
+
+Resin and brand names are trademarks of their owners.

@@ -88,7 +88,9 @@ Import: STL, OBJ, 3MF. Export: the formats below, or STL.
 | Prusa SL1 / SL1S SPEED | `.sl1` / `.sl1s` |
 | Generic 4K / 8K (placeholders, edit before use) | `.goo`, `.ctb` v4 |
 
-Profiles hold the screen, volume, mirroring and format only; exposure comes from the resin profile. Anycubic and Creality Halot are not supported: their file formats are not written yet.
+Printer profiles hold the screen, volume, mirroring and format only; exposure comes from the resin profile.
+
+Resin profiles: 3 generic presets (untested guesses) plus 144 published Elegoo, Phrozen, Anycubic, Siraya Tech, eSun, Monocure and Liqcreate settings in [`profiles/resins`](profiles/resins). **None is tested on hardware: print a calibration piece first.** The picker shows those for the selected printer, and `sslicer profiles --printer ID` / `--info NAME` shows each source. "(approx.)" profiles were published for a different machine. Anycubic and Creality Halot are not supported: their file formats are not written yet.
 
 UVtools 7.0.0 read sample files of each format correctly. Details: [docs/EXPORT.md](docs/EXPORT.md).
 

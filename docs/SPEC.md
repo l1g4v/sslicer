@@ -437,7 +437,9 @@ pub struct Mesh { pub vertices: Vec<Vec3>, pub triangles: Vec<[u32; 3]> } // f32
 pub struct Printer { /* id, name, px: [u32;2], volume_mm: [f32;3], mirror: [bool;2],
                         rotate90: bool, formats: Vec<Format>, film: Film */ }
 pub struct Resin   { /* layer_height, exposure, bottom_exposure, bottom_layers,
-                        transition_layers, normal: Motion, bottom: Motion, pwm */ }
+                        transition_layers, normal: Motion, bottom: Motion, pwm,
+                        origin (flattened): source, source_date, printer,
+                        printer_class, note; all optional */ }
 pub struct Motion  { /* lift: [Stage;2], retract: [Stage;2], rest_before_lift,
                         rest_after_lift, rest_after_retract */ }
 pub struct Run     { pub len: u32, pub value: u8 }
@@ -452,6 +454,8 @@ pub fn slice(scene: &Scene, printer: &Printer, resin: &Resin, opts: &SliceOption
 - Core code has no GUI, printing to stdout, or global state. The CLI, GUI and MCP server call the same functions.
 - Errors use one `thiserror` enum. Library code does not panic on bad input files.
 - Import limits: 2 GB per file, 50 million triangles, 4 GB uncompressed for 3MF.
+
+**Resin profiles:** three generic presets in code plus every `profiles/resins/*.toml` (built in by `crates/core/build.rs`; users add their own in the config folder, keyed by `name`). Built-in files carry `source`, `source_date` and exactly one of `printer` (a printer id) or `printer_class` (`mono-lcd-4k`, `-6k`, `-12k`; approximate, taken from one other machine, never averaged). Pickers list exact matches, then class matches, then profiles with neither field. `Resin::validate` rejects impossible values; `Resin::exposure_warning` only warns about unusual exposure. Only published values are stored. Fields a source omits use sslicer defaults and the file's header says which (lift motion, transition and, for Elegoo, bottom layer counts). Ranges use the lower bound, tolerances the nominal value. **No profile is tested on hardware.**
 
 **MCP:** stdio by default. Tools: `import_model`, `inspect_scene`, `transform`, `orient`, `arrange`, `hollow`, `add_drain_hole`, `split_plan`, `split_apply`, `generate_supports`, `edit_supports`, `slice`, `check_islands`, `list_profiles`, `export`, `save_project`, `open_project`. File access only inside directories given by `--allow-dir`, or, without it, one private default projects folder in the user data directory (created on first use, mode 0700 on Unix; `--allow-dir` replaces it). Paths are checked after resolving symlinks and `..`; the folders in use are logged at startup (Leon, Telegram, 2026-12-26). No overwrite without `overwrite: true`. Logs go to stderr, since stdout carries the protocol.
 

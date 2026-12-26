@@ -1,0 +1,28 @@
+# Source: Prusa Research SLA profiles (PrusaSlicer, AGPL-3.0), "[sla_material:Siraya Tech Fast Grey @0.05]".
+# Prusa model: first layer at bottom exposure, then a fade over faded_layers = 10 (PrusaSlicer default).
+# No lift settings (tilt release): sslicer printer default motion.
+# UNTESTED ON HARDWARE.
+name = "Siraya Tech Fast Grey 50µm @ prusa-sl1"
+layer_height = 0.05
+exposure = 10.0
+bottom_exposure = 35.0
+bottom_layers = 1
+transition_layers = 9
+source = "https://github.com/prusa3d/PrusaSlicer-settings-prusa-sla/tree/b049df0c95fede5d9d03542ad9cb370f9c36d031"
+source_date = "2026-12-26"
+printer = "prusa-sl1"
+note = "PrusaSlicer fades from the first layer; lift settings not published."
+
+[normal]
+lift = [{ distance_mm = 1.0, speed_mm_s = 1.0, delay_s = 0.0 }, { distance_mm = 3.0, speed_mm_s = 2.0, delay_s = 0.0 }]
+retract = [{ distance_mm = 3.0, speed_mm_s = 2.0, delay_s = 0.0 }, { distance_mm = 1.0, speed_mm_s = 1.0, delay_s = 0.0 }]
+rest_before_lift = 0.0
+rest_after_lift = 0.5
+rest_after_retract = 0.0
+
+[bottom]
+lift = [{ distance_mm = 1.0, speed_mm_s = 1.0, delay_s = 0.0 }, { distance_mm = 3.0, speed_mm_s = 2.0, delay_s = 0.0 }]
+retract = [{ distance_mm = 3.0, speed_mm_s = 2.0, delay_s = 0.0 }, { distance_mm = 1.0, speed_mm_s = 1.0, delay_s = 0.0 }]
+rest_before_lift = 0.0
+rest_after_lift = 0.5
+rest_after_retract = 0.0

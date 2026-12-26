@@ -103,6 +103,9 @@ pub struct Resin {
     pub bottom_layers: u32,
     /// Layers over which exposure transitions from bottom to normal.
     pub transition_layers: u32,
+    /// Where the numbers come from and which machine they are for.
+    #[serde(flatten)]
+    pub origin: Origin,
     /// Motion settings for normal layers.
     pub normal: Motion,
     /// Motion settings for bottom layers.
@@ -132,6 +135,114 @@ impl Resin {
         }
         Ok(())
     }
+
+    /// 0 exact printer, 1 printer class, 2 machine-independent; `None` when the
+    /// profile is for another machine.
+    pub fn fit(&self, printer: &Printer) -> Option<u8> {
+        match (&self.origin.printer, &self.origin.printer_class) {
+            (Some(id), _) => (*id == printer.id).then_some(0),
+            (None, Some(c)) => (printer_class(printer) == Some(c.as_str())).then_some(1),
+            (None, None) => Some(2),
+        }
+    }
+
+    /// Name for pickers and lists.
+    pub fn label(&self) -> String {
+        match self.origin.note.as_deref() {
+            Some(GENERIC) => format!("{} ({GENERIC})", self.name),
+            _ => self.name.clone(),
+        }
+    }
+
+    /// Source, date and caveat, one per line.
+    pub fn info(&self) -> String {
+        let o = &self.origin;
+        let mut lines = vec![match (&o.source, &o.source_date) {
+            (Some(s), Some(d)) => format!("Source: {s} (read {d})"),
+            (Some(s), None) => format!("Source: {s}"),
+            _ => "No published source".into(),
+        }];
+        lines.extend(o.note.clone());
+        lines.extend(self.exposure_warning());
+        lines.push("Not tested on hardware.".into());
+        lines.join("\n")
+    }
+
+    /// A warning, not an error, for exposure far from what resins at this layer
+    /// height usually need: it catches typos such as 25 for 2.5.
+    pub fn exposure_warning(&self) -> Option<String> {
+        let scale = (self.layer_height / 0.05).clamp(0.6, 2.0);
+        // Bottom layers are overexposed anyway, so layer height barely matters.
+        for (what, v, lo, hi) in [
+            ("exposure", self.exposure, scale, 20.0 * scale),
+            ("bottom exposure", self.bottom_exposure, 5.0, 120.0),
+        ] {
+            if !(lo..=hi).contains(&v) {
+                return Some(format!(
+                    "Check the {what}: {v} s is unusual for {} mm layers.",
+                    self.layer_height
+                ));
+            }
+        }
+        None
+    }
+}
+
+const GENERIC: &str = "generic, untested";
+
+fn generic() -> Origin {
+    Origin {
+        note: Some(GENERIC.into()),
+        ..Origin::default()
+    }
+}
+
+/// Provenance of a resin profile (all optional; old files load without it).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Origin {
+    /// URL the values were published at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Date the source was read, `YYYY-MM-DD`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_date: Option<String>,
+    /// Printer id the values were published for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub printer: Option<String>,
+    /// Approximate printer class (see [`printer_class`]) when no machine of
+    /// ours is named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub printer_class: Option<String>,
+    /// Caveat to show the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Rough LCD class of a printer, from the long side of its screen.
+///
+/// ponytail: the printer profile does not say mono or colour, so only ids
+/// containing "color" are excluded; add a field if more colour 4K+ machines appear.
+pub fn printer_class(printer: &Printer) -> Option<&'static str> {
+    if printer.id.contains("color") || printer.id.starts_with("prusa-") {
+        return None;
+    }
+    match printer.px[0].max(printer.px[1]) {
+        3000..=4500 => Some("mono-lcd-4k"),
+        4501..=6500 => Some("mono-lcd-6k"),
+        10500..=12500 => Some("mono-lcd-12k"),
+        _ => None,
+    }
+}
+
+/// The resins to offer for `printer`: exact matches, then class matches, then
+/// profiles tied to no machine (generic and hand-made ones).
+pub fn resins_for<'a>(all: &'a [Resin], printer: &Printer) -> Vec<&'a Resin> {
+    let mut fit: Vec<(u8, &Resin)> = all
+        .iter()
+        .filter_map(|r| Some((r.fit(printer)?, r)))
+        .collect();
+    fit.sort_by_key(|&(rank, _)| rank);
+    fit.into_iter().map(|(_, r)| r).collect()
 }
 
 /// Lift / retract motion for one group of layers (spec section 8).
@@ -220,12 +331,12 @@ pub fn builtin_printers() -> Vec<Printer> {
         .collect()
 }
 
-/// Built-in resin profiles: draft (100 µm), standard (50 µm) and fine (25 µm).
+/// Built-in resin profiles: three generic presets (draft 100 µm, standard
+/// 50 µm, fine 25 µm), then `profiles/resins/*.toml`, each with its source.
 ///
-/// Exposure/lift values are common starting points for grey resin; they are
-/// untested on hardware (spec section 9).
+/// None is tested on hardware (spec section 9).
 pub fn builtin_resins() -> Vec<Resin> {
-    vec![
+    let mut all = vec![
         Resin {
             name: "Draft 100µm".into(),
             layer_height: 0.1,
@@ -236,6 +347,7 @@ pub fn builtin_resins() -> Vec<Resin> {
             normal: Motion::default_two_stage(),
             bottom: Motion::default_two_stage(),
             pwm: None,
+            origin: generic(),
         },
         Resin {
             name: "Standard 50µm".into(),
@@ -247,6 +359,7 @@ pub fn builtin_resins() -> Vec<Resin> {
             normal: Motion::default_two_stage(),
             bottom: Motion::default_two_stage(),
             pwm: None,
+            origin: generic(),
         },
         Resin {
             name: "Fine 25µm".into(),
@@ -258,8 +371,16 @@ pub fn builtin_resins() -> Vec<Resin> {
             normal: Motion::default_two_stage(),
             bottom: Motion::default_two_stage(),
             pwm: None,
+            origin: generic(),
         },
-    ]
+    ];
+    // Generated by build.rs from the directory.
+    all.extend(
+        include!(concat!(env!("OUT_DIR"), "/resins.rs"))
+            .iter()
+            .map(|text| toml::from_str(text).expect("built-in resin profile is valid")),
+    );
+    all
 }
 
 /// Directory for the user's own profiles: `$SSLICER_CONFIG_DIR`, else `sslicer`

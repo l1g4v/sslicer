@@ -1,14 +1,20 @@
-//! Registers every `profiles/printers/*.toml` as a built-in printer, so the
-//! list cannot drift from the directory.
+//! Registers every `profiles/{printers,resins}/*.toml` as built in, so the
+//! lists cannot drift from the directories.
 
 use std::path::PathBuf;
 
 fn main() {
-    let dir =
-        PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../profiles/printers");
+    register("printers");
+    register("resins");
+}
+
+fn register(kind: &str) {
+    let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap())
+        .join("../../profiles")
+        .join(kind);
     println!("cargo:rerun-if-changed={}", dir.display());
     let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .expect("profiles/printers is readable")
+        .expect("profile directory is readable")
         .map(|e| e.expect("directory entry").path())
         .filter(|p| p.extension().is_some_and(|e| e == "toml"))
         .collect();
@@ -21,6 +27,6 @@ fn main() {
         .iter()
         .map(|p| format!("include_str!({:?}),\n", p.display().to_string()))
         .collect();
-    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("printers.rs");
-    std::fs::write(out, format!("[\n{list}]\n")).expect("write printers.rs");
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join(format!("{kind}.rs"));
+    std::fs::write(out, format!("[\n{list}]\n")).expect("write profile list");
 }
