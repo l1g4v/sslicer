@@ -107,7 +107,8 @@ enum Command {
         /// auto, lattice, tree, bar or grid.
         #[arg(long, value_parser = parse_mode)]
         mode: Option<Mode>,
-        /// Height of the part's lowest point above the plate, mm.
+        /// Height of the part's lowest point above the plate, mm. Raised for
+        /// `--mode lattice` when one lattice cell would not fit.
         #[arg(long)]
         lift: Option<f32>,
         /// Allow supports to land on the part when the plate is unreachable.
@@ -290,6 +291,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             p.mode = mode.unwrap_or(p.mode);
             p.allow_part_landing |= allow_landing;
             p.z_lift_mm = lift.unwrap_or(p.z_lift_mm);
+            if loaded.is_none() {
+                p.fit_lift();
+            }
             let part = support::lift(&part, p.z_lift_mm);
             let set = match loaded {
                 Some(mut set) => {

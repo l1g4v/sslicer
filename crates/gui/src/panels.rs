@@ -657,7 +657,32 @@ impl App {
             }
         });
         if self.preset != old {
+            let mode = self.params.mode;
             self.params = SupportParams::preset(self.preset).with_film(self.printer.film);
+            self.params.mode = mode;
+        }
+        ui.horizontal(|ui| {
+            for (mode, name, what) in [
+                (Mode::Auto, "Auto", "Lattice where there is room, tree elsewhere"),
+                (Mode::Lattice, "Lattice", "Stiff scaffold of crossed diamonds"),
+                (Mode::Tree, "Tree", "Bars that merge on the way down"),
+                (Mode::Bar, "Bars", "One braced bar per contact"),
+            ] {
+                let button = Button::selectable(self.params.mode == mode, name)
+                    .frame_when_inactive(true)
+                    .min_size(egui::vec2(58.0, 28.0));
+                if ui.add(button).on_hover_text(what).clicked() {
+                    self.params.mode = mode;
+                }
+            }
+        });
+        let mut fitted = self.params.clone();
+        fitted.fit_lift();
+        if fitted.z_lift_mm > self.params.z_lift_mm {
+            ui.weak(format!(
+                "Lattice raises the part to {:.0} mm so one cell fits below.",
+                fitted.z_lift_mm
+            ));
         }
         ui.collapsing("Advanced", |ui| self.support_params(ui));
 
@@ -787,24 +812,6 @@ impl App {
     fn support_params(&mut self, ui: &mut Ui) {
         let p = &mut self.params;
         Grid::new("support").num_columns(2).show(ui, |ui| {
-            let l = ui.label("Structure");
-            ComboBox::from_id_salt("mode")
-                .selected_text(match p.mode {
-                    Mode::Auto => "Automatic",
-                    Mode::Lattice => "Lattice",
-                    Mode::Tree => "Tree",
-                    Mode::Bar => "Bars",
-                    Mode::Grid => "Plain grid",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut p.mode, Mode::Auto, "Automatic");
-                    ui.selectable_value(&mut p.mode, Mode::Lattice, "Lattice");
-                    ui.selectable_value(&mut p.mode, Mode::Tree, "Tree");
-                    ui.selectable_value(&mut p.mode, Mode::Bar, "Bars");
-                })
-                .response
-                .labelled_by(l.id);
-            ui.end_row();
             let l = ui.label("Bar bracing");
             ComboBox::from_id_salt("cross")
                 .selected_text(match p.cross {

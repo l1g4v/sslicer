@@ -101,8 +101,10 @@ fn acceptance_and_baseline_table() {
         "model    mode     anchors volume_mm3 islands minima weak unrouted collisions lattice"
     );
     for (name, model) in models() {
+        let mut grid_count = None;
         for mode in [Mode::Grid, Mode::Tree, Mode::Auto] {
             let (_, sup, r, _) = run(&model, mode);
+            grid_count = grid_count.or(Some(r.anchor_count));
             println!(
                 "{name:<8} {:<8} {:>7} {:>10.1} {:>7} {:>6} {:>4} {:>8} {:>10} {}",
                 format!("{mode:?}"),
@@ -129,6 +131,10 @@ fn acceptance_and_baseline_table() {
                     r.collisions
                 );
                 assert!(r.anchor_count > 0);
+                assert!(r.weak_layers.is_empty(), "{name} {mode:?}");
+                // Contact budget: well below twice what a plain grid uses.
+                let grid = grid_count.expect("grid runs first");
+                assert!(r.anchor_count <= grid * 8 / 5, "{name} {mode:?}");
                 assert!(
                     r.unsupported_minima.is_empty(),
                     "{name} {mode:?}: {:?}",
@@ -209,38 +215,51 @@ fn presets_and_modes_validate() {
     for preset in [Preset::Light, Preset::Medium, Preset::Heavy] {
         SupportParams::preset(preset).validate().unwrap();
     }
-    // High enough for the scaffold to exist.
-    let params = SupportParams {
-        z_lift_mm: 30.0,
+    // Asking for a lattice gives one with every preset: the lift makes room.
+    for preset in [Preset::Light, Preset::Medium, Preset::Heavy] {
+        let mut params = SupportParams::preset(preset);
+        params.mode = Mode::Lattice;
+        params.fit_lift();
+        let part = lift(&flat(), params.z_lift_mm);
+        let set = SupportSet::generate(&part, params).unwrap();
+        let sup = set.build(&part);
+        let r = validate(&part, &set, &sup);
+        println!(
+            "lattice flat {preset:?} z{}: {} anchors, {:.1} mm3",
+            set.params.z_lift_mm, r.anchor_count, r.support_volume_mm3
+        );
+        assert!(sup.lattice);
+        // Most contacts stand on lattice nodes, not on fallback bars.
+        let bars = sup
+            .struts
+            .iter()
+            .filter(|s| {
+                s.a.truncate() == s.b.truncate()
+                    && s.b.z == set.params.base_height_mm
+                    && s.a.z - s.b.z > set.params.cell_height_mm() + 0.01
+            })
+            .count();
+        assert!(bars * 5 < r.anchor_count, "{preset:?}: {bars} bars");
+        assert!(
+            r.islands.is_empty() && r.collisions.is_empty() && r.unrouted.is_empty(),
+            "{preset:?} {} {} {}",
+            r.islands.len(),
+            r.collisions.len(),
+            r.unrouted.len()
+        );
+    }
+
+    // Automatic picks the lattice by itself when the overhang is high enough.
+    let high = SupportParams {
+        z_lift_mm: 15.0,
         ..Default::default()
     };
-    let part = lift(&flat(), params.z_lift_mm);
-    let set = SupportSet::generate(&part, params).unwrap();
-    let sup = set.build(&part);
-    let r = validate(&part, &set, &sup);
-    println!(
-        "lattice flat z30: {} anchors, {:.1} mm3, unrouted {}",
-        r.anchor_count,
-        r.support_volume_mm3,
-        r.unrouted.len()
-    );
-    assert!(sup.lattice);
-    assert!(
-        sup.struts
-            .iter()
-            .any(|s| s.a.z != s.b.z && s.a.x != s.b.x && s.a.y == s.b.y)
-    );
-    assert!(
-        r.islands.is_empty() && r.collisions.is_empty(),
-        "{:?} {:?}",
-        r.islands.len(),
-        r.collisions.len()
-    );
+    let part = lift(&flat(), high.z_lift_mm);
+    let set = SupportSet::generate(&part, high).unwrap();
+    assert!(set.build(&part).lattice);
 
-    for mode in [Mode::Bar, Mode::Lattice] {
-        let (_, _, r, _) = run(&flat(), mode);
-        assert!(r.islands.is_empty() && r.collisions.is_empty(), "{mode:?}");
-    }
+    let (_, _, r, _) = run(&flat(), Mode::Bar);
+    assert!(r.islands.is_empty() && r.collisions.is_empty());
     let bad = SupportParams {
         tip_diameter_mm: 2.0,
         ..Default::default()

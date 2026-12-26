@@ -361,9 +361,13 @@ impl Router<'_> {
                 }
             }
             options.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            let pick = options
-                .into_iter()
-                .find(|(_, n)| load.get(n).copied().unwrap_or(0) < 6 && self.tight(h, pos(*n), r));
+            // Six tips per node look and break off best; dense contacts share
+            // more before any of them has to fall back to a bar.
+            let pick = [6, 16].into_iter().find_map(|limit| {
+                options.iter().copied().find(|(_, n)| {
+                    load.get(n).copied().unwrap_or(0) < limit && self.tight(h, pos(*n), r)
+                })
+            });
             match pick {
                 Some((_, n)) => {
                     *load.entry(n).or_default() += 1;
@@ -539,6 +543,7 @@ pub(super) fn build(bvh: &Bvh, anchors: &[Anchor], p: &SupportParams) -> Support
     let mut mesh = Mesh::default();
     let mut unrouted = Vec::new();
     let mut heads = Vec::new();
+    let mut cones = Vec::new();
     let sides = p.strut_sides;
 
     let mut order: Vec<&Anchor> = anchors.iter().collect();
@@ -551,28 +556,15 @@ pub(super) fn build(bvh: &Bvh, anchors: &[Anchor], p: &SupportParams) -> Support
             });
             continue;
         };
-        let tip_r = a.tip_diameter.unwrap_or(p.tip_diameter_mm) / 2.0;
-        frustum(
-            &mut mesh,
-            start,
-            end,
-            tip_r,
-            (p.tip_base_diameter_mm / 2.0).max(tip_r),
-            sides,
-        );
-        if p.ball_diameter_mm > 0.0 {
-            router.joints.push((a.pos, p.ball_diameter_mm / 2.0));
-        }
-        router.joints.push((end, router.radius()));
+        cones.push((a, start, end));
         heads.push((a.id, end));
     }
 
-    let h = p.diamond_width_mm * p.diamond_angle_deg.to_radians().tan();
-    let lowest = heads.iter().map(|x| x.1.z).fold(f32::INFINITY, f32::min);
+    let high = |z: f32| z - p.base_height_mm >= p.cell_height_mm();
     let lattice = match p.mode {
         Mode::Lattice => true,
-        // ponytail: one region for the whole part; per-region choice needs anchor clustering.
-        Mode::Auto => heads.len() >= 12 && lowest - p.base_height_mm >= h,
+        // Heads too low for a node come back from `lattice` and become trees.
+        Mode::Auto => heads.iter().filter(|h| high(h.1.z)).count() >= 12,
         _ => false,
     };
     let total = heads.len();
@@ -590,6 +582,17 @@ pub(super) fn build(bvh: &Bvh, anchors: &[Anchor], p: &SupportParams) -> Support
             .find(|a| a.id == id)
             .map_or(Vec3::ZERO, |a| a.pos);
         unrouted.push(Unrouted { id, pos });
+    }
+    // A head without a shaft would float, so only routed ones are built.
+    cones.retain(|(a, ..)| !unrouted.iter().any(|u| u.id == a.id));
+    for (a, start, end) in cones {
+        let tip_r = a.tip_diameter.unwrap_or(p.tip_diameter_mm) / 2.0;
+        let base_r = (p.tip_base_diameter_mm / 2.0).max(tip_r);
+        frustum(&mut mesh, start, end, tip_r, base_r, sides);
+        if p.ball_diameter_mm > 0.0 {
+            router.joints.push((a.pos, p.ball_diameter_mm / 2.0));
+        }
+        router.joints.push((end, router.radius()));
     }
     if p.mode != Mode::Grid {
         router.brace();

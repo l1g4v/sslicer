@@ -18,7 +18,7 @@ pub enum Preset {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
-    /// Lattice for large high regions, tree otherwise (spec 3.5).
+    /// Lattice where at least 12 contacts are high enough, tree below (spec 3.5).
     #[default]
     Auto,
     /// Tango "smart support": crossed-diamond scaffold.
@@ -172,6 +172,20 @@ impl SupportParams {
             Film::Acf => 20.0,
         };
         self
+    }
+
+    /// Height of one lattice cell.
+    pub fn cell_height_mm(&self) -> f32 {
+        self.diamond_width_mm * self.diamond_angle_deg.to_radians().tan()
+    }
+
+    /// Raises the lift where [`Mode::Lattice`] needs it: one cell must fit under
+    /// the part, or there is nothing to build and bars would take over.
+    pub fn fit_lift(&mut self) {
+        if self.mode == Mode::Lattice {
+            let need = self.base_height_mm + self.cell_height_mm() + self.tip_length_mm;
+            self.z_lift_mm = self.z_lift_mm.max(need.ceil());
+        }
     }
 
     pub fn validate(&self) -> Result<(), String> {

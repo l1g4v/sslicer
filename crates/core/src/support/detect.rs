@@ -227,6 +227,9 @@ pub struct Sample {
     pub border: bool,
 }
 
+/// Cosine of 30 degrees: faces closer than this form one smooth surface.
+const SMOOTH_COS: f32 = 0.866;
+
 fn key(v: Vec3) -> [i32; 3] {
     [v.x, v.y, v.z].map(|c| (c * 1e4).round() as i32)
 }
@@ -242,8 +245,17 @@ fn exposed(bvh: &Bvh, p: Vec3, n: Vec3) -> bool {
     p.z > 0.1 && !bvh.inside(p + n * 0.02)
 }
 
+/// A lowest point of the surface.
+#[derive(Debug, Clone, Copy)]
+pub struct Minimum {
+    pub pos: Vec3,
+    pub normal: Vec3,
+    /// A tip, as opposed to a flat face or a long ridge.
+    pub point: bool,
+}
+
 /// Lowest points: welded vertex patches whose neighbours are all higher.
-pub fn local_minima(mesh: &Mesh, bvh: &Bvh) -> Vec<(Vec3, Vec3)> {
+pub fn local_minima(mesh: &Mesh, bvh: &Bvh) -> Vec<Minimum> {
     let mut ids: BTreeMap<[i32; 3], usize> = BTreeMap::new();
     let mut pos = Vec::new();
     let mut normals: Vec<Vec3> = Vec::new();
@@ -302,16 +314,26 @@ pub fn local_minima(mesh: &Mesh, bvh: &Bvh) -> Vec<(Vec3, Vec3)> {
         // A seam between overlapping shells has solid just below and inward.
         let inward = -Vec3::new(n.x, n.y, 0.0).normalize_or_zero() * 0.02 - Vec3::Z * 0.02;
         if n.z < 0.0 && exposed(bvh, pos[best], n) && !bvh.inside(pos[best] + inward) {
-            out.push((pos[best], n));
+            let point = patch.iter().all(|&i| pos[i].distance(pos[best]) < 1.0);
+            out.push(Minimum {
+                pos: pos[best],
+                normal: n,
+                point,
+            });
         }
     }
-    out.sort_by(|a, b| by_zyx(&a.0, &b.0));
+    out.sort_by(|a, b| by_zyx(&a.pos, &b.pos));
     out
 }
 
 /// Candidate points on faces flatter than the critical angle, borders first,
-/// each group ordered by (z, y, x).
-pub fn overhang_samples(mesh: &Mesh, bvh: &Bvh, p: &super::SupportParams) -> Vec<Sample> {
+/// each group ordered by (z, y, x). Spacing is tighter around lowest points.
+pub fn overhang_samples(
+    mesh: &Mesh,
+    bvh: &Bvh,
+    p: &super::SupportParams,
+    minima: &[Minimum],
+) -> Vec<Sample> {
     let min_down = p.critical_angle_deg.to_radians().cos();
     let tri = |t: &[u32; 3]| t.map(|i| mesh.vertices[i as usize]);
     let is_down = |n: Vec3| -n.z > min_down + 1e-4;
@@ -355,6 +377,20 @@ pub fn overhang_samples(mesh: &Mesh, bvh: &Bvh, p: &super::SupportParams) -> Vec
             }
         }
     }
+    // Where a curved surface merely passes the critical angle there is no edge.
+    for v in mesh.triangles.iter().map(tri) {
+        let n = normal(&v);
+        for i in 0..3 {
+            let mut k = [key(v[i]), key(v[(i + 1) % 3])];
+            k.sort_unstable();
+            if !is_down(n)
+                && let Some(e) = edges.get_mut(&k)
+                && e.3.dot(n) > SMOOTH_COS
+            {
+                e.0 += 1;
+            }
+        }
+    }
     for (count, a, b, n) in edges.into_values() {
         if count != 1 {
             continue;
@@ -370,8 +406,15 @@ pub fn overhang_samples(mesh: &Mesh, bvh: &Bvh, p: &super::SupportParams) -> Vec
             });
         }
     }
-    let lowest = mesh.bounds().map_or(0.0, |b| b.min.z);
     let crit = p.critical_angle_deg;
+    // Only the tip the print starts on is reinforced: it has little area to hold
+    // on to. Elsewhere the load pass adds contacts where the peel force asks.
+    let start = mesh.bounds().map_or(0.0, |b| b.min.z) + p.reinforce_height_mm;
+    let tips: Vec<Vec3> = minima
+        .iter()
+        .filter(|m| m.point && m.pos.z <= start)
+        .map(|m| m.pos)
+        .collect();
     out.retain(|s| exposed(bvh, s.pos, s.normal));
     for s in &mut out {
         let tilt = (-s.normal.z).clamp(-1.0, 1.0).acos().to_degrees();
@@ -380,8 +423,10 @@ pub fn overhang_samples(mesh: &Mesh, bvh: &Bvh, p: &super::SupportParams) -> Vec
         } else {
             p.anchor_distance_mm
         };
-        // Flat faces are not reinforced: all of one would count as "lowest".
-        s.spacing = if tilt > 10.0 && s.pos.z <= lowest + p.reinforce_height_mm {
+        let near_tip = tips
+            .iter()
+            .any(|t| t.distance(s.pos) <= p.reinforce_height_mm);
+        s.spacing = if near_tip {
             p.lowest_anchor_distance_mm.min(base)
         } else {
             base * (1.0 + 0.5 * (tilt / crit).clamp(0.0, 1.0))

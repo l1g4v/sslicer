@@ -363,7 +363,8 @@ impl Project {
     /// Generates supports. Manual and locked anchors, deletions and no-support
     /// zones of existing supports are kept; [`Project::clear_supports`] first to
     /// start over.
-    pub fn generate_supports(&mut self, id: u32, params: SupportParams) -> Result<()> {
+    pub fn generate_supports(&mut self, id: u32, mut params: SupportParams) -> Result<()> {
+        params.fit_lift();
         params.validate().map_err(Error::Prep)?;
         let item = self.get(id)?;
         let part = lift(&item.mesh, params.z_lift_mm);

@@ -246,10 +246,11 @@ impl SupportSet {
             self.grid_baseline(part, &bvh, region);
             return Ok(());
         }
-        let samples = detect::overhang_samples(part, &bvh, &p);
+        let minima = detect::local_minima(part, &bvh);
+        let samples = detect::overhang_samples(part, &bvh, &p, &minima);
 
-        for (pos, n) in detect::local_minima(part, &bvh) {
-            self.try_add(&bvh, region, pos, n, Kind::LocalMin, 0.5);
+        for m in &minima {
+            self.try_add(&bvh, region, m.pos, m.normal, Kind::LocalMin, 0.5);
         }
         self.islands(part, &bvh, region);
         for s in &samples {
@@ -669,7 +670,7 @@ pub fn validate(part: &Mesh, set: &SupportSet, supports: &Supports) -> Report {
     }
     report.unsupported_minima = detect::local_minima(part, &bvh)
         .into_iter()
-        .map(|m| m.0)
+        .map(|m| m.pos)
         .filter(|m| !held.iter().any(|a| a.pos.distance(*m) <= 0.5))
         .collect();
     report.collisions = supports
