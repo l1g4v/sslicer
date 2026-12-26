@@ -1,5 +1,8 @@
 //! Snapshot undo/redo.
 
+/// Older snapshots are dropped beyond this many.
+const MAX_STEPS: usize = 100;
+
 /// Undo/redo stack of whole-state snapshots (e.g. of a
 /// [`Scene`](crate::scene::Scene)). Call [`History::record`] before each edit.
 // ponytail: full copies; store per-object diffs if memory becomes a problem.
@@ -20,6 +23,9 @@ impl<T: Clone> History<T> {
 
     /// Saves `state` before it is changed; clears the redo stack.
     pub fn record(&mut self, state: &T) {
+        if self.undo.len() == MAX_STEPS {
+            self.undo.remove(0);
+        }
         self.undo.push(state.clone());
         self.redo.clear();
     }

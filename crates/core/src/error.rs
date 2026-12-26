@@ -103,6 +103,10 @@ pub enum Error {
     #[error("cannot split model: {0}")]
     Unsplittable(String),
 
+    /// The job was cancelled by the user.
+    #[error("cancelled")]
+    Cancelled,
+
     /// A wgpu operation failed during GPU slicing.
     #[error("GPU slicing failed: {0}")]
     Gpu(String),

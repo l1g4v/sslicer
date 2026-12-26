@@ -5,7 +5,7 @@ use std::path::Path;
 use crate::error::{Error, Result};
 use crate::mesh::Mesh;
 
-/// Writes `mesh` as binary STL, overwriting `path`.
+/// Writes `mesh` as binary STL, replacing `path`.
 pub fn export_stl(mesh: &Mesh, path: impl AsRef<Path>) -> Result<()> {
     let path = path.as_ref();
     let io = |e| Error::io(path.display().to_string(), e);
@@ -20,7 +20,7 @@ pub fn export_stl(mesh: &Mesh, path: impl AsRef<Path>) -> Result<()> {
             }
         })
         .collect();
-    let mut file = std::io::BufWriter::new(std::fs::File::create(path).map_err(io)?);
-    stl_io::write_stl(&mut file, tris.iter()).map_err(io)?;
-    std::io::Write::flush(&mut file).map_err(io)
+    let mut bytes = Vec::with_capacity(84 + 50 * tris.len());
+    stl_io::write_stl(&mut bytes, tris.iter()).map_err(io)?;
+    crate::export::write_atomic(path, &bytes)
 }

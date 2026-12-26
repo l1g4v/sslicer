@@ -175,6 +175,48 @@ impl SupportParams {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        // Outer limits keep typos and hostile input from exploding the work.
+        for (name, v, lo, hi) in [
+            ("critical_angle_deg", self.critical_angle_deg, 0.0, 89.0),
+            ("anchor_distance_mm", self.anchor_distance_mm, 0.2, 100.0),
+            (
+                "border_anchor_distance_mm",
+                self.border_anchor_distance_mm,
+                0.2,
+                100.0,
+            ),
+            (
+                "lowest_anchor_distance_mm",
+                self.lowest_anchor_distance_mm,
+                0.2,
+                100.0,
+            ),
+            ("reinforce_height_mm", self.reinforce_height_mm, 0.0, 100.0),
+            ("tip_diameter_mm", self.tip_diameter_mm, 0.05, 10.0),
+            ("tip_depth_mm", self.tip_depth_mm, 0.0, 5.0),
+            ("tip_length_mm", self.tip_length_mm, 0.1, 50.0),
+            ("ball_diameter_mm", self.ball_diameter_mm, 0.0, 10.0),
+            ("strut_diameter_mm", self.strut_diameter_mm, 0.1, 20.0),
+            ("diamond_width_mm", self.diamond_width_mm, 2.0, 100.0),
+            ("foot_height_mm", self.foot_height_mm, 0.0, 20.0),
+            ("foot_radius_mm", self.foot_radius_mm, 0.0, 20.0),
+            ("base_height_mm", self.base_height_mm, 0.0, 20.0),
+            ("base_offset_mm", self.base_offset_mm, 0.0, 50.0),
+            ("base_slot_angle_deg", self.base_slot_angle_deg, 5.0, 90.0),
+            ("z_lift_mm", self.z_lift_mm, 0.0, 200.0),
+            ("clearance_mm", self.clearance_mm, 0.0, 10.0),
+            ("sigma_film_kpa", self.sigma_film_kpa, 0.0, 1000.0),
+            ("safety_factor", self.safety_factor, 0.0, 100.0),
+            ("layer_height_mm", self.layer_height_mm, 0.01, 1.0),
+            ("cell_mm", self.cell_mm, 0.02, 1.0),
+        ] {
+            if !(lo..=hi).contains(&v) {
+                return Err(format!("{name} must be between {lo} and {hi}"));
+            }
+        }
+        if self.max_extend > 20 || self.height_width_ratio > 100 {
+            return Err("max_extend must be at most 20, height_width_ratio at most 100".into());
+        }
         let positive = [
             ("anchor_distance_mm", self.anchor_distance_mm),
             ("border_anchor_distance_mm", self.border_anchor_distance_mm),

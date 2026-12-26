@@ -1,0 +1,615 @@
+//! A print job being prepared: the document shared by the GUI and the MCP server.
+//!
+//! A [`Project`] holds world-space parts, each with optional supports, spread
+//! over one or more plates. Parts always rest on the plate (Z=0) or stand on
+//! their supports. Meshes are behind [`Arc`], so cloning a project is cheap:
+//! callers run slow operations on a clone in a worker thread and swap it in on
+//! success, which also gives snapshot undo.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use glam::{Quat, Vec3};
+
+use crate::error::{Error, Result};
+use crate::export::{self, Writer};
+use crate::mesh::export::export_stl;
+use crate::mesh::import::import_scene;
+use crate::mesh::{Aabb, Mesh};
+use crate::prep::arrange::arrange;
+use crate::prep::hollow::{DrainHole, HollowOptions, drill, hollow};
+use crate::prep::orient::{Orientation, auto_orient};
+use crate::prep::repair::{RepairOptions, RepairReport, repair};
+use crate::prep::split::{SplitOptions, SplitPlan, apply_split, plan_split};
+use crate::prep::{edge_defects, volume};
+use crate::profile::{Format, Printer, Resin};
+use crate::scene::{Scene, Transform};
+use crate::slice::{JobCtx, Layer, Run, SliceOptions, SliceStats, slice};
+use crate::support::{Island, Region, Report, SupportParams, SupportSet, find_islands};
+use crate::support::{geom, lift, validate};
+
+/// Generated supports of one part.
+#[derive(Debug, Clone)]
+pub struct Supported {
+    /// Anchors and parameters; edit a copy and pass it to [`Project::set_supports`].
+    pub set: SupportSet,
+    /// Support geometry including the raft.
+    pub mesh: Arc<Mesh>,
+    /// True for the lattice structure, false for bars/trees.
+    pub lattice: bool,
+    /// Checks made when the supports were built.
+    pub report: Report,
+}
+
+/// One part.
+#[derive(Debug, Clone)]
+pub struct Item {
+    /// Stable id within the project.
+    pub id: u32,
+    /// Display name.
+    pub name: String,
+    /// World-space mesh, resting on the plate or lifted onto its supports.
+    pub mesh: Arc<Mesh>,
+    /// Supports, if generated.
+    pub supports: Option<Arc<Supported>>,
+    /// Plate index; each plate is sliced and exported on its own.
+    pub plate: usize,
+    /// Open and over-shared edges; not `(0, 0)` means the mesh needs repair.
+    pub defects: (usize, usize),
+}
+
+impl Item {
+    /// Bounds of the part and its supports.
+    pub fn bounds(&self) -> Aabb {
+        let part = self.mesh.bounds().unwrap_or(Aabb {
+            min: Vec3::ZERO,
+            max: Vec3::ZERO,
+        });
+        match self.supports.as_ref().and_then(|s| s.mesh.bounds()) {
+            Some(b) => part.merge(b),
+            None => part,
+        }
+    }
+
+    /// True when the item leaves the printer's build volume.
+    pub fn out_of_bounds(&self, printer: &Printer) -> bool {
+        !export::fits(&self.bounds(), printer)
+    }
+
+    /// Replaces the geometry; old supports no longer match, so they go.
+    fn set_mesh(&mut self, mesh: Mesh) {
+        self.defects = edge_defects(&mesh);
+        self.mesh = Arc::new(lift(&mesh, 0.0));
+        self.supports = None;
+    }
+
+    /// Moves part and supports by a translation in XY and/or a turn about Z.
+    fn carry(&mut self, t: &Transform) {
+        // Z is copied, not computed, so everything stays exactly on the plate.
+        let at = |p: Vec3| t.apply_point(p).truncate().extend(p.z);
+        let moved = |m: &Mesh| {
+            Arc::new(Mesh::new(
+                m.vertices.iter().map(|&v| at(v)).collect(),
+                m.triangles.clone(),
+            ))
+        };
+        self.mesh = moved(&self.mesh);
+        if let Some(old) = &self.supports {
+            let mut s = Supported::clone(old);
+            s.mesh = moved(&s.mesh);
+            for a in &mut s.set.anchors {
+                a.pos = at(a.pos);
+                a.normal = t.apply_vector(a.normal);
+            }
+            s.set.tombstones.iter_mut().for_each(|p| *p = at(*p));
+            for z in &mut s.set.zones {
+                let (a, b) = (at(z.min), at(z.max));
+                *z = Region {
+                    min: a.min(b),
+                    max: a.max(b),
+                };
+            }
+            let r = &mut s.report;
+            r.islands.iter_mut().for_each(|i| i.pos = at(i.pos));
+            r.unsupported_minima.iter_mut().for_each(|p| *p = at(*p));
+            r.unrouted.iter_mut().for_each(|u| u.pos = at(u.pos));
+            for c in &mut r.collisions {
+                (c.a, c.b) = (at(c.a), at(c.b));
+            }
+            self.supports = Some(Arc::new(s));
+        }
+    }
+}
+
+/// Parts, supports and plates. See the module docs.
+#[derive(Debug, Clone, Default)]
+pub struct Project {
+    /// All parts, in import order.
+    pub items: Vec<Item>,
+    next_id: u32,
+}
+
+fn bad(message: impl Into<String>) -> Error {
+    Error::Prep(message.into())
+}
+
+impl Project {
+    /// The item with this id.
+    pub fn get(&self, id: u32) -> Result<&Item> {
+        self.items
+            .iter()
+            .find(|i| i.id == id)
+            .ok_or_else(|| bad(format!("no part with id {id}")))
+    }
+
+    fn get_mut(&mut self, id: u32) -> Result<&mut Item> {
+        self.items
+            .iter_mut()
+            .find(|i| i.id == id)
+            .ok_or_else(|| bad(format!("no part with id {id}")))
+    }
+
+    /// Items on one plate.
+    pub fn on_plate(&self, plate: usize) -> impl Iterator<Item = &Item> {
+        self.items.iter().filter(move |i| i.plate == plate)
+    }
+
+    /// Number of plates in use, at least 1.
+    pub fn plates(&self) -> usize {
+        self.items.iter().map(|i| i.plate + 1).max().unwrap_or(1)
+    }
+
+    /// Adds a mesh, resting on the plate; returns its id.
+    pub fn add(&mut self, name: impl Into<String>, mesh: Mesh, plate: usize) -> u32 {
+        self.next_id += 1;
+        let mut item = Item {
+            id: self.next_id,
+            name: name.into(),
+            mesh: Arc::default(),
+            supports: None,
+            plate,
+            defects: (0, 0),
+        };
+        item.set_mesh(mesh);
+        self.items.push(item);
+        self.next_id
+    }
+
+    /// Imports a model file centred on the plate, or beside what is already
+    /// there. OBJ groups are kept together as one part; 3MF build items become
+    /// separate parts in their relative positions.
+    pub fn import(&mut self, path: &Path, plate: usize) -> Result<Vec<u32>> {
+        let scene = import_scene(path)?;
+        let mut meshes: Vec<(String, Mesh)> = scene
+            .world_meshes()
+            .map(|(name, mesh)| (name.to_string(), mesh))
+            .collect();
+        let is_obj = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("obj"));
+        if is_obj && meshes.len() > 1 {
+            let mut all = Mesh::default();
+            meshes.iter().for_each(|(_, m)| geom::append(&mut all, m));
+            let name = path.file_stem().unwrap_or_default().to_string_lossy();
+            meshes = vec![(name.into_owned(), all)];
+        }
+        let group = scene
+            .bounds()
+            .ok_or_else(|| bad("the file contains no geometry"))?;
+        let mut shift = -group.center().truncate();
+        if let Some(b) = self.on_plate(plate).map(Item::bounds).reduce(Aabb::merge) {
+            shift.x = b.max.x + 5.0 - group.min.x;
+        }
+        let t = Transform::translation(shift.extend(0.0));
+        Ok(meshes
+            .into_iter()
+            .map(|(name, mesh)| self.add(name, mesh.transformed(&t), plate))
+            .collect())
+    }
+
+    /// Removes a part.
+    pub fn remove(&mut self, id: u32) -> Result<()> {
+        self.get(id)?;
+        self.items.retain(|i| i.id != id);
+        Ok(())
+    }
+
+    /// Copies a part, with its supports, next to the original.
+    pub fn duplicate(&mut self, id: u32) -> Result<u32> {
+        let mut copy = self.get(id)?.clone();
+        self.next_id += 1;
+        copy.id = self.next_id;
+        let step = copy.bounds().size().x + 5.0;
+        copy.carry(&Transform::translation(Vec3::X * step));
+        self.items.push(copy);
+        Ok(self.next_id)
+    }
+
+    /// Puts a part on another plate.
+    pub fn set_plate(&mut self, id: u32, plate: usize) -> Result<()> {
+        if plate > self.items.len() {
+            return Err(bad(format!("plate {plate} is out of range")));
+        }
+        self.get_mut(id)?.plate = plate;
+        Ok(())
+    }
+
+    /// Slides a part (and its supports) over the plate.
+    pub fn move_by(&mut self, id: u32, x: f32, y: f32) -> Result<()> {
+        if !(x.is_finite() && y.is_finite() && x.abs().max(y.abs()) <= 1e4) {
+            return Err(bad("move distance must be within 10000 mm"));
+        }
+        self.get_mut(id)?
+            .carry(&Transform::translation(Vec3::new(x, y, 0.0)));
+        Ok(())
+    }
+
+    /// Rotates, scales or mirrors a part about its centre and rests it on the
+    /// plate again. Removes its supports.
+    pub fn transform(&mut self, id: u32, t: Transform) -> Result<()> {
+        let m = t.matrix().matrix3;
+        let det = m.determinant().abs();
+        if !(t.matrix().is_finite() && (1e-9..=1e9).contains(&det)) {
+            return Err(bad("the rotation or scale is out of range"));
+        }
+        let item = self.get_mut(id)?;
+        let c = item.mesh.bounds().map_or(Vec3::ZERO, |b| b.center());
+        let about = Transform::translation(c)
+            .then(t)
+            .then(Transform::translation(-c));
+        let defects = item.defects;
+        let mesh = item.mesh.transformed(&about);
+        item.mesh = Arc::new(lift(&mesh, 0.0));
+        (item.supports, item.defects) = (None, defects);
+        Ok(())
+    }
+
+    /// Scored orientations for a part, best first.
+    pub fn orientations(&self, id: u32) -> Result<Vec<Orientation>> {
+        auto_orient(&self.get(id)?.mesh)
+    }
+
+    /// Applies a rotation, e.g. from [`Project::orientations`].
+    pub fn rotate(&mut self, id: u32, rotation: Quat) -> Result<()> {
+        self.transform(id, Transform(glam::Affine3A::from_quat(rotation)))
+    }
+
+    /// Lays out every part, opening more plates when needed. Returns the number
+    /// of plates. Nothing changes on error.
+    // ponytail: first-fit over bounding boxes; nest outlines when plates get crowded.
+    pub fn arrange(&mut self, printer: &Printer, gap: f32) -> Result<usize> {
+        if !(0.0..=100.0).contains(&gap) {
+            return Err(bad("gap must be 0 to 100 mm"));
+        }
+        let size = [printer.volume_mm[0], printer.volume_mm[1]];
+        let mut order: Vec<(usize, Aabb)> = (self.items.iter().map(Item::bounds))
+            .enumerate()
+            .collect();
+        let area = |b: &Aabb| b.size().x * b.size().y;
+        order.sort_by(|a, b| area(&b.1).total_cmp(&area(&a.1)).then(a.0.cmp(&b.0)));
+        let mut plates: Vec<(Scene, Vec<usize>)> = Vec::new();
+        'items: for (i, b) in order {
+            // Only the bounding box matters, so two corners stand in for the part.
+            let corners = Mesh::new(vec![b.min, b.max], Vec::new());
+            for (scene, members) in &mut plates {
+                let mut trial = scene.clone();
+                trial.add(&self.items[i].name, corners.clone());
+                if arrange(&mut trial, size, gap).is_ok() {
+                    *scene = trial;
+                    members.push(i);
+                    continue 'items;
+                }
+            }
+            let mut scene = Scene::new();
+            scene.add(&self.items[i].name, corners);
+            arrange(&mut scene, size, gap)?;
+            plates.push((scene, vec![i]));
+        }
+        for (plate, (scene, members)) in plates.iter().enumerate() {
+            for (object, &i) in scene.objects.iter().zip(members) {
+                self.items[i].carry(&object.transform);
+                self.items[i].plate = plate;
+            }
+        }
+        Ok(plates.len())
+    }
+
+    /// Basic mesh repair.
+    pub fn repair(&mut self, id: u32) -> Result<RepairReport> {
+        let item = self.get_mut(id)?;
+        let (mesh, report) = repair(&item.mesh, &RepairOptions::default())?;
+        item.set_mesh(mesh);
+        Ok(report)
+    }
+
+    /// Hollows a part and cuts drain holes. Returns `(cavities, holes)`.
+    pub fn hollow(&mut self, id: u32, opts: &HollowOptions) -> Result<(usize, usize)> {
+        let item = self.get_mut(id)?;
+        let out = hollow(&item.mesh, opts)?;
+        let counts = (out.cavities.len(), out.holes.len());
+        item.set_mesh(out.mesh);
+        Ok(counts)
+    }
+
+    /// Cuts a drain hole by hand.
+    pub fn drill(&mut self, id: u32, hole: DrainHole) -> Result<()> {
+        let item = self.get_mut(id)?;
+        let mesh = drill(&item.mesh, &[hole])?;
+        if (volume(&mesh) - volume(&item.mesh)).abs() < 1e-3 {
+            return Err(bad("the drain hole does not touch the part"));
+        }
+        item.set_mesh(mesh);
+        Ok(())
+    }
+
+    /// Plans a split into parts that fit the printer; changes nothing.
+    pub fn plan_split(&self, id: u32, opts: &SplitOptions) -> Result<SplitPlan> {
+        plan_split(&self.get(id)?.mesh, opts)
+    }
+
+    /// Replaces a part by the pieces of `plan`, which must have been made from
+    /// the part as it is now. Pieces keep their positions: call
+    /// [`Project::arrange`] next.
+    pub fn apply_split(&mut self, id: u32, plan: &SplitPlan) -> Result<Vec<u32>> {
+        let item = self.get(id)?.clone();
+        let parts = apply_split(&item.mesh, plan)?;
+        self.remove(id)?;
+        Ok(parts
+            .into_iter()
+            .enumerate()
+            .map(|(n, mesh)| self.add(format!("{} {}", item.name, n + 1), mesh, item.plate))
+            .collect())
+    }
+
+    /// Generates supports. Manual and locked anchors, deletions and no-support
+    /// zones of existing supports are kept; [`Project::clear_supports`] first to
+    /// start over.
+    pub fn generate_supports(&mut self, id: u32, params: SupportParams) -> Result<()> {
+        params.validate().map_err(Error::Prep)?;
+        let item = self.get(id)?;
+        let part = lift(&item.mesh, params.z_lift_mm);
+        let mut set = match &item.supports {
+            Some(s) => {
+                let mut set = s.set.clone();
+                shift_z(&mut set, params.z_lift_mm - s.set.params.z_lift_mm);
+                set.params = params;
+                set
+            }
+            None => SupportSet::new(params),
+        };
+        set.regenerate(&part, Region::ALL).map_err(Error::Prep)?;
+        self.build(id, part, set)
+    }
+
+    /// Rebuilds the support geometry from an edited anchor set.
+    pub fn set_supports(&mut self, id: u32, set: SupportSet) -> Result<()> {
+        set.params.validate().map_err(Error::Prep)?;
+        if set.anchors.iter().any(|a| !a.pos.is_finite()) {
+            return Err(bad("a support position is not a number"));
+        }
+        let part = lift(&self.get(id)?.mesh, set.params.z_lift_mm);
+        self.build(id, part, set)
+    }
+
+    fn build(&mut self, id: u32, part: Mesh, set: SupportSet) -> Result<()> {
+        let built = set.build(&part);
+        let report = validate(&part, &set, &built);
+        let item = self.get_mut(id)?;
+        item.mesh = Arc::new(part);
+        item.supports = Some(Arc::new(Supported {
+            set,
+            mesh: Arc::new(built.mesh),
+            lattice: built.lattice,
+            report,
+        }));
+        Ok(())
+    }
+
+    /// Removes supports and puts the part back on the plate.
+    pub fn clear_supports(&mut self, id: u32) -> Result<()> {
+        let item = self.get_mut(id)?;
+        if item.supports.take().is_some() {
+            item.mesh = Arc::new(lift(&item.mesh, 0.0));
+        }
+        Ok(())
+    }
+
+    /// Unsupported islands on a plate at the given layer height, with the id of
+    /// the part each belongs to.
+    pub fn islands(&self, plate: usize, layer_height: f32, ctx: &JobCtx) -> Vec<(u32, Island)> {
+        let mut out = Vec::new();
+        for item in self.on_plate(plate) {
+            if ctx.is_cancelled() {
+                break;
+            }
+            let mut meshes = vec![Mesh::clone(&item.mesh)];
+            let mut cell = SupportParams::default().cell_mm;
+            if let Some(s) = &item.supports {
+                meshes.push(Mesh::clone(&s.mesh));
+                cell = s.set.params.cell_mm;
+            }
+            let (found, _) = find_islands(&meshes, cell, layer_height);
+            out.extend(found.into_iter().map(|i| (item.id, i)));
+        }
+        out.sort_by_key(|(_, i)| i.layer);
+        out
+    }
+
+    /// The parts and supports of a plate as a slicer scene.
+    pub fn scene(&self, plate: usize) -> Scene {
+        let mut scene = Scene::new();
+        for item in self.on_plate(plate) {
+            scene.add(&item.name, Mesh::clone(&item.mesh));
+            if let Some(s) = &item.supports {
+                scene.add(format!("{} supports", item.name), Mesh::clone(&s.mesh));
+            }
+        }
+        scene
+    }
+
+    /// Slices a plate and checks it for islands. The result holds the exact
+    /// pixels that [`Sliced::export`] writes.
+    pub fn slice(
+        &self,
+        plate: usize,
+        printer: &Printer,
+        resin: &Resin,
+        opts: &SliceOptions,
+        ctx: &JobCtx,
+    ) -> Result<Sliced> {
+        printer.validate().map_err(Error::Prep)?;
+        resin.validate().map_err(Error::Prep)?;
+        let mut names = self
+            .on_plate(plate)
+            .filter(|i| i.out_of_bounds(printer))
+            .map(|i| i.name.as_str());
+        if let Some(first) = names.next() {
+            let more = names.count();
+            let and = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            return Err(bad(format!(
+                "\"{first}\"{and} is outside the build volume of {}. Move, arrange or split it.",
+                printer.name
+            )));
+        }
+        let scene = self.scene(plate);
+        if scene.is_empty() {
+            return Err(bad("there is nothing on this plate to slice"));
+        }
+        let area = printer.pixel_area_mm2();
+        let (mut layers, mut mm3) = (Vec::new(), 0.0f64);
+        let stats = slice(&scene, printer, resin, opts, ctx, &mut |l: Layer| {
+            mm3 += f64::from(l.area_mm2(area) * resin.layer_height);
+            layers.push(pack(&l));
+            Ok::<(), Error>(())
+        })?;
+        drop(scene);
+        let islands = self.islands(plate, resin.layer_height, ctx);
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        Ok(Sliced {
+            printer: printer.clone(),
+            resin: resin.clone(),
+            seconds: export::print_seconds(resin, stats.layer_count),
+            volume_ml: (mm3 / 1000.0) as f32,
+            stats,
+            islands,
+            layers,
+        })
+    }
+
+    /// Writes a plate, supports included, as one STL.
+    pub fn export_stl(&self, plate: usize, path: &Path, overwrite: bool) -> Result<()> {
+        let mut all = Mesh::default();
+        for o in &self.scene(plate).objects {
+            geom::append(&mut all, &o.mesh);
+        }
+        if all.is_empty() {
+            return Err(bad("there is nothing on this plate to export"));
+        }
+        export::check_target(path, overwrite)?;
+        export_stl(&all, path)
+    }
+}
+
+fn shift_z(set: &mut SupportSet, dz: f32) {
+    set.anchors.iter_mut().for_each(|a| a.pos.z += dz);
+    set.tombstones.iter_mut().for_each(|p| p.z += dz);
+    for z in &mut set.zones {
+        z.min.z += dz;
+        z.max.z += dz;
+    }
+}
+
+/// `len << 8 | value`, merged across rows. Screens are under 2^16 pixels wide;
+/// longer runs are split at 2^24 - 1.
+fn pack(layer: &Layer) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    for r in &layer.runs {
+        if let Some(last) = out.last_mut()
+            && *last as u8 == r.value
+            && (*last >> 8) + r.len < 1 << 24
+        {
+            *last += r.len << 8;
+            continue;
+        }
+        out.push(r.len << 8 | u32::from(r.value));
+    }
+    out.shrink_to_fit();
+    out
+}
+
+/// A sliced plate: every layer, ready to preview and export.
+// ponytail: layers stay in memory (4 bytes per run); spill to disk if plates get too big.
+pub struct Sliced {
+    /// Printer profile used.
+    pub printer: Printer,
+    /// Resin profile used.
+    pub resin: Resin,
+    /// Backend, timing and layer count.
+    pub stats: SliceStats,
+    /// Resin volume, millilitres.
+    pub volume_ml: f32,
+    /// Estimated print time, seconds.
+    pub seconds: f32,
+    /// Unsupported islands with the id of their part, lowest first.
+    pub islands: Vec<(u32, Island)>,
+    layers: Vec<Vec<u32>>,
+}
+
+impl Sliced {
+    /// Number of layers.
+    pub fn len(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// True when there are no layers.
+    pub fn is_empty(&self) -> bool {
+        self.layers.is_empty()
+    }
+
+    /// Runs of a layer as `(length, grey)`, row-major over the whole screen;
+    /// runs may continue from one row into the next.
+    pub fn runs(&self, index: usize) -> impl Iterator<Item = (u32, u8)> + '_ {
+        self.layers[index].iter().map(|&r| (r >> 8, r as u8))
+    }
+
+    /// One layer as produced by the slicer.
+    pub fn layer(&self, index: usize) -> Layer {
+        let width = self.printer.px[0];
+        let (mut runs, mut column) = (Vec::new(), 0);
+        for (mut len, value) in self.runs(index) {
+            while len > 0 {
+                let n = len.min(width - column);
+                runs.push(Run { len: n, value });
+                column = (column + n) % width;
+                len -= n;
+            }
+        }
+        Layer {
+            index: index as u32,
+            z_top_mm: (index + 1) as f32 * self.resin.layer_height,
+            runs,
+        }
+    }
+
+    /// Writes the print file; the extension selects the format.
+    pub fn export(&self, path: &Path, overwrite: bool, ctx: &JobCtx) -> Result<Format> {
+        let format = export::format_for_path(&self.printer, path)?;
+        export::check_target(path, overwrite)?;
+        let mut writer = Writer::new(&self.printer, &self.resin, format)?;
+        for i in 0..self.len() {
+            if ctx.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            writer.push(&self.layer(i))?;
+            ctx.report((i + 1) as f32 / self.len() as f32);
+        }
+        writer.finish(path, overwrite)?;
+        Ok(format)
+    }
+}

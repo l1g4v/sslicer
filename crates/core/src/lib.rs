@@ -15,6 +15,8 @@
 //! - [`slice`] — the slicing engine. [`slice::slice`] streams run-length-encoded
 //!   grey [`Layer`](slice::Layer)s at printer resolution with anti-aliasing,
 //!   on the GPU (wgpu) with automatic CPU fallback, or on either explicitly.
+//! - [`project`] — parts, supports and plates: the document behind the GUI and
+//!   the MCP server.
 //! - [`export`] — `.goo`, `.ctb`, `.sl1` print files (see `docs/EXPORT.md`).
 //! - [`error`] — the [`Error`] type returned by every fallible operation.
 //!
@@ -60,6 +62,7 @@ pub mod export;
 pub mod mesh;
 pub mod prep;
 pub mod profile;
+pub mod project;
 pub mod scene;
 pub mod slice;
 pub mod support;

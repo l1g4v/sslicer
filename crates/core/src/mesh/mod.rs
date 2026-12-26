@@ -9,6 +9,7 @@ pub mod import;
 pub mod primitives;
 
 use glam::Vec3;
+use rayon::prelude::*;
 
 use crate::error::MeshError;
 
@@ -110,6 +111,29 @@ impl Mesh {
             area += 0.5 * (vb - va).cross(vc - va).length();
         }
         area
+    }
+
+    /// First surface hit of a ray: `(distance in units of dir, triangle index)`.
+    pub fn raycast(&self, origin: Vec3, dir: Vec3) -> Option<(f32, usize)> {
+        self.triangles
+            .par_iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                let [a, b, c] = t.map(|v| self.vertices[v as usize]);
+                let (e1, e2) = (b - a, c - a);
+                let h = dir.cross(e2);
+                let det = e1.dot(h);
+                if det.abs() < 1e-12 {
+                    return None;
+                }
+                let s = origin - a;
+                let u = s.dot(h) / det;
+                let q = s.cross(e1);
+                let v = dir.dot(q) / det;
+                let d = e2.dot(q) / det;
+                (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && d > 0.0).then_some((d, i))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
     }
 
     /// Returns a new mesh with every vertex transformed by `t`.

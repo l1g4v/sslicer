@@ -13,6 +13,7 @@ use std::io::Write;
 use std::path::Path;
 
 use crate::error::{Error, Result};
+use crate::mesh::Aabb;
 use crate::profile::{Format, Motion, Printer, Resin};
 use crate::scene::Scene;
 use crate::slice::{JobCtx, Layer, SliceOptions, SliceStats};
@@ -84,6 +85,32 @@ fn layer_seconds(motion: &Motion, exposure: f32) -> f32 {
         .map(|s| s.distance_mm / s.speed_mm_s)
         .sum();
     exposure + travel + motion.rest_before_lift + motion.rest_after_lift + motion.rest_after_retract
+}
+
+/// True when `b` lies inside the printer's build volume.
+pub(crate) fn fits(b: &Aabb, printer: &Printer) -> bool {
+    let [x, y, z] = printer.volume_mm;
+    let e = 1e-3;
+    b.min.x >= -x / 2.0 - e
+        && b.max.x <= x / 2.0 + e
+        && b.min.y >= -y / 2.0 - e
+        && b.max.y <= y / 2.0 + e
+        && b.min.z >= -e
+        && b.max.z <= z + e
+}
+
+/// Estimated print time, ignoring firmware acceleration.
+pub fn print_seconds(resin: &Resin, layers: u32) -> f32 {
+    (0..layers)
+        .map(|i| {
+            let motion = if i < resin.bottom_layers {
+                &resin.bottom
+            } else {
+                &resin.normal
+            };
+            layer_seconds(motion, exposure_of(resin, i))
+        })
+        .sum()
 }
 
 fn validate(printer: &Printer, resin: &Resin, format: Format) -> Result<()> {
@@ -298,7 +325,8 @@ struct Job<'a> {
     name: String,
 }
 
-fn check_target(path: &Path, overwrite: bool) -> Result<()> {
+/// Errors when `path` exists and `overwrite` is not set.
+pub(crate) fn check_target(path: &Path, overwrite: bool) -> Result<()> {
     // ponytail: check-then-rename; a file created in between is replaced.
     // Use renameat2(NOREPLACE) if concurrent writers ever matter.
     if !overwrite && path.exists() {
@@ -310,7 +338,9 @@ fn check_target(path: &Path, overwrite: bool) -> Result<()> {
     Ok(())
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+/// Writes through a temporary file and a rename, so `path` is never half written
+/// and a symlink at `path` is replaced, not followed.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let io = |e| Error::io(path.display().to_string(), e);
     let name = path
         .file_name()
@@ -345,21 +375,12 @@ pub fn export(
 ) -> Result<SliceStats> {
     let mut writer = Writer::new(printer, resin, format)?;
     check_target(path, overwrite)?; // fail before slicing
-    if let Some(b) = scene.bounds() {
+    if scene.bounds().is_some_and(|b| !fits(&b, printer)) {
         let [x, y, z] = printer.volume_mm;
-        let e = 1e-3;
-        if b.min.x < -x / 2.0 - e
-            || b.max.x > x / 2.0 + e
-            || b.min.y < -y / 2.0 - e
-            || b.max.y > y / 2.0 + e
-            || b.min.z < -e
-            || b.max.z > z + e
-        {
-            return Err(bad(format!(
-                "scene is outside the {x} x {y} x {z} mm build volume of '{}'",
-                printer.id
-            )));
-        }
+        return Err(bad(format!(
+            "scene is outside the {x} x {y} x {z} mm build volume of '{}'",
+            printer.id
+        )));
     }
     let stats = crate::slice::slice(scene, printer, resin, opts, ctx, &mut |layer| {
         writer.push(&layer)

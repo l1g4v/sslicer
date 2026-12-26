@@ -6,6 +6,8 @@
 //!
 //! Units: millimetres and seconds. `Speed` values are mm/s.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 /// A resin printer (LCD/MSLA machine) profile.
@@ -30,6 +32,17 @@ pub struct Printer {
 }
 
 impl Printer {
+    /// Checks the numbers every part of the slicer relies on.
+    pub fn validate(&self) -> Result<(), String> {
+        let px_ok = self.px.iter().all(|p| (1..=65535).contains(p));
+        let volume_ok = self.volume_mm.iter().all(|v| (1.0..=5000.0).contains(v));
+        if px_ok && volume_ok {
+            Ok(())
+        } else {
+            Err(format!("printer '{}': bad px or volume_mm", self.id))
+        }
+    }
+
     /// Pixel pitch in mm: `[pitch_x, pitch_y]`, derived from resolution and
     /// build volume.
     pub fn pixel_pitch_mm(&self) -> [f32; 2] {
@@ -97,6 +110,28 @@ pub struct Resin {
     /// Optional PWM control (printer-specific; see [`Pwm`]).
     #[serde(default)]
     pub pwm: Option<Pwm>,
+}
+
+impl Resin {
+    /// Checks the numbers every part of the slicer relies on.
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, v, lo, hi) in [
+            ("layer_height", self.layer_height, 0.01, 0.3),
+            ("exposure", self.exposure, 0.01, 600.0),
+            ("bottom_exposure", self.bottom_exposure, 0.01, 600.0),
+        ] {
+            if !(lo..=hi).contains(&v) {
+                return Err(format!(
+                    "resin '{}': {name} must be between {lo} and {hi}",
+                    self.name
+                ));
+            }
+        }
+        if self.bottom_layers > 1000 || self.transition_layers > 1000 {
+            return Err(format!("resin '{}': too many bottom layers", self.name));
+        }
+        Ok(())
+    }
 }
 
 /// Lift / retract motion for one group of layers (spec section 8).
@@ -235,4 +270,96 @@ pub fn builtin_resins() -> Vec<Resin> {
             pwm: None,
         },
     ]
+}
+
+/// Directory for the user's own profiles: `$SSLICER_CONFIG_DIR`, else `sslicer`
+/// in `%APPDATA%`, `$XDG_CONFIG_HOME` or `~/.config`.
+pub fn config_dir() -> Option<PathBuf> {
+    let var = |k| {
+        std::env::var_os(k)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    var("SSLICER_CONFIG_DIR").or_else(|| {
+        var("APPDATA")
+            .or_else(|| var("XDG_CONFIG_HOME"))
+            .or_else(|| var("HOME").map(|h| h.join(".config")))
+            .map(|p| p.join("sslicer"))
+    })
+}
+
+/// Built-in printers plus `printers/*.toml` from [`config_dir`]. A user profile
+/// replaces the built-in one with the same id; unusable files are logged and skipped.
+pub fn printers() -> Vec<Printer> {
+    let mut all = builtin_printers();
+    merge(&mut all, user_files("printers", Printer::validate), |p| &p.id);
+    all
+}
+
+/// Built-in resins plus `resins/*.toml` from [`config_dir`], matched by name.
+pub fn resins() -> Vec<Resin> {
+    let mut all = builtin_resins();
+    merge(&mut all, user_files("resins", Resin::validate), |r| &r.name);
+    all
+}
+
+fn merge<T>(all: &mut Vec<T>, user: Vec<T>, key: fn(&T) -> &String) {
+    for u in user {
+        match all.iter_mut().find(|a| key(a) == key(&u)) {
+            Some(slot) => *slot = u,
+            None => all.push(u),
+        }
+    }
+}
+
+fn user_files<T: serde::de::DeserializeOwned>(
+    kind: &str,
+    check: fn(&T) -> Result<(), String>,
+) -> Vec<T> {
+    let Some(entries) = config_dir().and_then(|d| std::fs::read_dir(d.join(kind)).ok()) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "toml"))
+        .collect();
+    paths.sort();
+    let load = |p: &PathBuf| -> Result<T, String> {
+        let text = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
+        let value = toml::from_str(&text).map_err(|e| e.to_string())?;
+        check(&value).map(|()| value)
+    };
+    paths
+        .iter()
+        .filter_map(|p| match load(p) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                log::warn!("ignoring profile {}: {e}", p.display());
+                None
+            }
+        })
+        .collect()
+}
+
+/// Saves a resin as a user profile, replacing one with the same name.
+pub fn save_resin(resin: &Resin) -> crate::Result<PathBuf> {
+    use crate::Error;
+    resin.validate().map_err(Error::Prep)?;
+    let slug: String = resin
+        .name
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .take(80)
+        .collect();
+    if slug.trim_matches('-').is_empty() {
+        return Err(Error::Prep("the resin profile needs a name".into()));
+    }
+    let dir = config_dir()
+        .ok_or_else(|| Error::Prep("no home directory to save the profile in".into()))?
+        .join("resins");
+    std::fs::create_dir_all(&dir).map_err(|e| Error::io(dir.display().to_string(), e))?;
+    let path = dir.join(format!("{slug}.toml"));
+    let text = toml::to_string(resin).map_err(|e| Error::Prep(e.to_string()))?;
+    crate::export::write_atomic(&path, text.as_bytes())?;
+    Ok(path)
 }

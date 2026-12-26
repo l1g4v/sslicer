@@ -603,6 +603,34 @@ fn load_walk(
     out
 }
 
+/// Regions of the union of `meshes` that start in mid-air, lowest first, and the
+/// number of ignored ones under [`TINY_ISLAND_MM2`].
+pub fn find_islands(meshes: &[Mesh], cell_mm: f32, layer_height: f32) -> (Vec<Island>, usize) {
+    let (mut islands, mut tiny) = (Vec::new(), 0);
+    let Some(raster) = Raster::new(meshes, cell_mm, layer_height) else {
+        return (islands, tiny);
+    };
+    raster.for_each_layer(meshes, |layer| {
+        if layer.k == 0 {
+            return;
+        }
+        for comp in layer.comps.iter().filter(|c| c.below.is_empty()) {
+            let area_mm2 = comp.cells.len() as f32 * raster.cell_area();
+            if area_mm2 < TINY_ISLAND_MM2 {
+                tiny += 1;
+                continue;
+            }
+            let c = raster.pos(comp.cells[comp.cells.len() / 2]);
+            islands.push(Island {
+                layer: layer.k,
+                pos: c.extend((layer.k as f32 + 0.5) * raster.lh),
+                area_mm2,
+            });
+        }
+    });
+    (islands, tiny)
+}
+
 /// Re-slices part plus supports and checks islands, minima, collisions and load.
 pub fn validate(part: &Mesh, set: &SupportSet, supports: &Supports) -> Report {
     let p = &set.params;
@@ -621,27 +649,7 @@ pub fn validate(part: &Mesh, set: &SupportSet, supports: &Supports) -> Report {
     };
 
     let both = [part.clone(), supports.mesh.clone()];
-    if let Some(raster) = Raster::new(&both, p.cell_mm, p.layer_height_mm) {
-        raster.for_each_layer(&both, |layer| {
-            if layer.k == 0 {
-                return;
-            }
-            for comp in layer.comps.iter().filter(|c| c.below.is_empty()) {
-                let area = comp.cells.len() as f32 * raster.cell_area();
-                if area < TINY_ISLAND_MM2 {
-                    report.tiny_islands += 1;
-                    continue;
-                }
-                let c = raster.pos(comp.cells[comp.cells.len() / 2]);
-                let pos = c.extend((layer.k as f32 + 0.5) * raster.lh);
-                report.islands.push(Island {
-                    layer: layer.k,
-                    pos,
-                    area_mm2: area,
-                });
-            }
-        });
-    }
+    (report.islands, report.tiny_islands) = find_islands(&both, p.cell_mm, p.layer_height_mm);
     if !supports.mesh.is_empty() {
         let only = std::slice::from_ref(&supports.mesh);
         if let Some(raster) = Raster::new(only, p.cell_mm.max(0.1), p.layer_height_mm) {
