@@ -1,0 +1,282 @@
+//! Printer and resin profiles.
+//!
+//! Types mirror spec section 8. Profiles are plain data (serde) so they can be
+//! stored as TOML; [`builtin_printers`] and [`builtin_resins`] ship sensible
+//! defaults so the CLI and tests have something to use without config files.
+//!
+//! Units: millimetres and seconds. `Speed` values are mm/s.
+
+use serde::{Deserialize, Serialize};
+
+/// A resin printer (LCD/MSLA machine) profile.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Printer {
+    /// Stable machine identifier (used for profile files and exports).
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// Screen resolution in pixels: `[width, height]`.
+    pub px: [u32; 2],
+    /// Build volume in mm: `[x, y, z]`.
+    pub volume_mm: [f32; 3],
+    /// Image mirroring: `[mirror_x, mirror_y]`.
+    pub mirror: [bool; 2],
+    /// Reserved: machine-specific 90° orientation flag (export concern).
+    pub rotate90: bool,
+    /// Export formats this machine accepts, in preference order.
+    pub formats: Vec<Format>,
+    /// Film type, used by the peel-load model.
+    pub film: Film,
+}
+
+impl Printer {
+    /// Pixel pitch in mm: `[pitch_x, pitch_y]`, derived from resolution and
+    /// build volume.
+    pub fn pixel_pitch_mm(&self) -> [f32; 2] {
+        [
+            self.volume_mm[0] / self.px[0] as f32,
+            self.volume_mm[1] / self.px[1] as f32,
+        ]
+    }
+
+    /// Pixel area in mm² (used to turn coverage into area).
+    pub fn pixel_area_mm2(&self) -> f32 {
+        let [px, py] = self.pixel_pitch_mm();
+        px * py
+    }
+}
+
+/// Export file formats (spec section 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Format {
+    /// Elegoo `.goo` V3.0.
+    Goo,
+    /// Chitubox `.ctb` (v4 plain / v5 encrypted).
+    Ctb,
+    /// Prusa `.sl1`.
+    Sl1,
+    /// Prusa `.sl1s` (SL1S SPEED).
+    Sl1s,
+    /// Anycubic family (later per spec).
+    Anycubic,
+}
+
+/// Vat film type (affects the peel-load constants).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Film {
+    /// Standard FEP.
+    #[default]
+    Fep,
+    /// Advanced composite film (ACF / nFEP).
+    Acf,
+}
+
+/// A resin / exposure profile.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Resin {
+    /// Display name.
+    pub name: String,
+    /// Layer height in mm.
+    pub layer_height: f32,
+    /// Normal-layer exposure time in seconds.
+    pub exposure: f32,
+    /// Bottom-layer exposure time in seconds.
+    pub bottom_exposure: f32,
+    /// Number of solid bottom layers.
+    pub bottom_layers: u32,
+    /// Layers over which exposure transitions from bottom to normal.
+    pub transition_layers: u32,
+    /// Motion settings for normal layers.
+    pub normal: Motion,
+    /// Motion settings for bottom layers.
+    pub bottom: Motion,
+    /// Optional PWM control (printer-specific; see [`Pwm`]).
+    #[serde(default)]
+    pub pwm: Option<Pwm>,
+}
+
+/// Lift / retract motion for one group of layers (spec section 8).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Motion {
+    /// Two-stage lift: `[stage1, stage2]`.
+    pub lift: [Stage; 2],
+    /// Two-stage retract: `[stage1, stage2]`.
+    pub retract: [Stage; 2],
+    /// Rest before lift, seconds.
+    pub rest_before_lift: f32,
+    /// Rest after lift, seconds.
+    pub rest_after_lift: f32,
+    /// Rest after retract, seconds.
+    pub rest_after_retract: f32,
+}
+
+impl Motion {
+    /// A sensible default two-stage motion (50 µm-class machine).
+    pub fn default_two_stage() -> Self {
+        Motion {
+            lift: [
+                Stage {
+                    distance_mm: 1.0,
+                    speed_mm_s: 60.0,
+                    delay_s: 0.0,
+                },
+                Stage {
+                    distance_mm: 3.0,
+                    speed_mm_s: 120.0,
+                    delay_s: 0.0,
+                },
+            ],
+            retract: [
+                Stage {
+                    distance_mm: 1.0,
+                    speed_mm_s: 120.0,
+                    delay_s: 0.0,
+                },
+                Stage {
+                    distance_mm: 3.0,
+                    speed_mm_s: 120.0,
+                    delay_s: 0.0,
+                },
+            ],
+            rest_before_lift: 0.0,
+            rest_after_lift: 0.5,
+            rest_after_retract: 0.0,
+        }
+    }
+}
+
+/// One stage of a lift or retract move.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Stage {
+    /// Travel distance in mm.
+    pub distance_mm: f32,
+    /// Speed in mm/s.
+    pub speed_mm_s: f32,
+    /// Pause after the stage, seconds.
+    pub delay_s: f32,
+}
+
+/// Optional PWM (pulse-width modulation) motion control.
+///
+/// Some machines drive lift/retract speed with PWM duty cycles instead of raw
+/// speed. Fields are printer-specific; all optional.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Pwm {
+    /// PWM frequency in Hz.
+    pub frequency_hz: Option<f32>,
+    /// Lift duty cycle 0..1.
+    pub lift_duty: Option<f32>,
+    /// Retract duty cycle 0..1.
+    pub retract_duty: Option<f32>,
+}
+
+/// Built-in printer profiles. Values from spec section 6.2 (UVtools-sourced),
+/// except the two generic entries which are placeholders for unknown machines.
+pub fn builtin_printers() -> Vec<Printer> {
+    vec![
+        Printer {
+            id: "generic-4k".into(),
+            name: "Generic 4K mono (placeholder)".into(),
+            px: [3650, 2048],
+            volume_mm: [97.2, 54.0, 120.0],
+            mirror: [true, false],
+            rotate90: false,
+            formats: vec![Format::Goo, Format::Ctb],
+            film: Film::Fep,
+        },
+        Printer {
+            id: "generic-8k".into(),
+            name: "Generic 8K mono (placeholder)".into(),
+            px: [7680, 4320],
+            volume_mm: [162.0, 91.1, 200.0],
+            mirror: [true, false],
+            rotate90: false,
+            formats: vec![Format::Goo, Format::Ctb],
+            film: Film::Fep,
+        },
+        Printer {
+            id: "elegoo-mars-5-ultra".into(),
+            name: "Elegoo Mars 5 Ultra".into(),
+            px: [8520, 4320],
+            volume_mm: [153.36, 77.76, 165.0],
+            mirror: [true, false],
+            rotate90: false,
+            formats: vec![Format::Goo, Format::Ctb],
+            film: Film::Acf,
+        },
+        Printer {
+            id: "elegoo-saturn-4-ultra-16k".into(),
+            name: "Elegoo Saturn 4 Ultra 16K".into(),
+            px: [15120, 6230],
+            volume_mm: [211.68, 118.37, 220.0],
+            mirror: [true, false],
+            rotate90: false,
+            formats: vec![Format::Goo, Format::Ctb],
+            film: Film::Acf,
+        },
+        Printer {
+            id: "prusa-sl1".into(),
+            name: "Prusa SL1".into(),
+            px: [1440, 2560],
+            volume_mm: [68.04, 120.96, 150.0],
+            mirror: [true, false],
+            rotate90: false,
+            formats: vec![Format::Sl1],
+            film: Film::Fep,
+        },
+        Printer {
+            id: "prusa-sl1s-speed".into(),
+            name: "Prusa SL1S SPEED".into(),
+            px: [1620, 2560],
+            volume_mm: [81.0, 128.0, 150.0],
+            mirror: [true, false],
+            rotate90: false,
+            formats: vec![Format::Sl1s],
+            film: Film::Fep,
+        },
+    ]
+}
+
+/// Built-in resin profiles: draft (100 µm), standard (50 µm) and fine (25 µm).
+///
+/// Exposure/lift values are common starting points for grey resin; they are
+/// untested on hardware (spec section 9).
+pub fn builtin_resins() -> Vec<Resin> {
+    vec![
+        Resin {
+            name: "Draft 100µm".into(),
+            layer_height: 0.1,
+            exposure: 2.2,
+            bottom_exposure: 8.0,
+            bottom_layers: 5,
+            transition_layers: 3,
+            normal: Motion::default_two_stage(),
+            bottom: Motion::default_two_stage(),
+            pwm: None,
+        },
+        Resin {
+            name: "Standard 50µm".into(),
+            layer_height: 0.05,
+            exposure: 2.0,
+            bottom_exposure: 8.0,
+            bottom_layers: 6,
+            transition_layers: 4,
+            normal: Motion::default_two_stage(),
+            bottom: Motion::default_two_stage(),
+            pwm: None,
+        },
+        Resin {
+            name: "Fine 25µm".into(),
+            layer_height: 0.025,
+            exposure: 1.8,
+            bottom_exposure: 8.0,
+            bottom_layers: 6,
+            transition_layers: 4,
+            normal: Motion::default_two_stage(),
+            bottom: Motion::default_two_stage(),
+            pwm: None,
+        },
+    ]
+}

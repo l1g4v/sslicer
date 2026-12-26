@@ -1,0 +1,19 @@
+[package]
+name = "sslicer"
+description = "Thin CLI for the sslicer SLA printer slicer."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "sslicer"
+path = "src/main.rs"
+
+[dependencies]
+sslicer-core = { path = "../core" }
+clap = { workspace = true }
+image = { workspace = true }
+env_logger = { workspace = true }
+log = { workspace = true }

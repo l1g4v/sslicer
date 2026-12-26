@@ -1,0 +1,147 @@
+//! Mesh data model: vertices, triangles, validation and simple queries.
+//!
+//! Coordinates are in millimetres, Z up. The mesh is a plain indexed triangle
+//! list; orientation convention is counter-clockwise when viewed from outside
+//! (right-hand rule for the face normal).
+
+pub mod import;
+pub mod primitives;
+
+use glam::Vec3;
+
+use crate::error::MeshError;
+
+/// An indexed triangle mesh in millimetres.
+///
+/// `vertices` are positions; `triangles` index into them, counter-clockwise
+/// seen from outside the solid.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Mesh {
+    /// Vertex positions in mm.
+    pub vertices: Vec<Vec3>,
+    /// Triangle index triples into [`Mesh::vertices`].
+    pub triangles: Vec<[u32; 3]>,
+}
+
+impl Mesh {
+    /// Builds a mesh from vertex positions and triangle indices.
+    pub fn new(vertices: Vec<Vec3>, triangles: Vec<[u32; 3]>) -> Self {
+        Mesh { vertices, triangles }
+    }
+
+    /// Number of vertices.
+    pub fn vertex_count(&self) -> usize {
+        self.vertices.len()
+    }
+
+    /// Number of triangles.
+    pub fn triangle_count(&self) -> usize {
+        self.triangles.len()
+    }
+
+    /// True when the mesh has neither vertices nor triangles.
+    pub fn is_empty(&self) -> bool {
+        self.vertices.is_empty() && self.triangles.is_empty()
+    }
+
+    /// Validates the mesh structure.
+    ///
+    /// Checks for: at least one vertex and one triangle, finite coordinates,
+    /// in-range triangle indices, and the maximum triangle count.
+    pub fn validate(&self) -> std::result::Result<(), MeshError> {
+        use crate::error::MAX_TRIANGLES;
+        if self.vertices.is_empty() {
+            return Err(MeshError::NoVertices);
+        }
+        if self.triangles.is_empty() {
+            return Err(MeshError::NoTriangles);
+        }
+        if self.triangles.len() > MAX_TRIANGLES {
+            return Err(MeshError::TooManyTriangles {
+                count: self.triangles.len(),
+                limit: MAX_TRIANGLES,
+            });
+        }
+        for (i, v) in self.vertices.iter().enumerate() {
+            if !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite() {
+                return Err(MeshError::NonFiniteVertex { index: i });
+            }
+        }
+        let n = self.vertices.len();
+        for (t, tri) in self.triangles.iter().enumerate() {
+            for &idx in tri {
+                if idx as usize >= n {
+                    return Err(MeshError::IndexOutOfBounds {
+                        triangle: t,
+                        index: idx as usize,
+                        count: n,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Axis-aligned bounding box of the mesh, or `None` when empty.
+    pub fn bounds(&self) -> Option<Aabb> {
+        if self.vertices.is_empty() {
+            return None;
+        }
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        for v in &self.vertices {
+            min = min.min(*v);
+            max = max.max(*v);
+        }
+        Some(Aabb { min, max })
+    }
+
+    /// Total surface area in mm².
+    pub fn surface_area(&self) -> f32 {
+        let mut area = 0.0;
+        for [a, b, c] in &self.triangles {
+            let va = self.vertices[*a as usize];
+            let vb = self.vertices[*b as usize];
+            let vc = self.vertices[*c as usize];
+            area += 0.5 * (vb - va).cross(vc - va).length();
+        }
+        area
+    }
+
+    /// Returns a new mesh with every vertex transformed by `t`.
+    pub fn transformed(&self, t: &crate::scene::Transform) -> Mesh {
+        Mesh {
+            vertices: self.vertices.iter().map(|v| t.apply_point(*v)).collect(),
+            triangles: self.triangles.clone(),
+        }
+    }
+}
+
+/// Axis-aligned bounding box.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Aabb {
+    /// Minimum corner.
+    pub min: Vec3,
+    /// Maximum corner.
+    pub max: Vec3,
+}
+
+impl Aabb {
+    /// Merges two boxes into their union.
+    pub fn merge(self, other: Self) -> Self {
+        Aabb {
+            min: self.min.min(other.min),
+            max: self.max.max(other.max),
+        }
+    }
+
+    /// Centre point.
+    pub fn center(&self) -> Vec3 {
+        (self.min + self.max) * 0.5
+    }
+
+    /// Side lengths.
+    pub fn size(&self) -> Vec3 {
+        self.max - self.min
+    }
+}
