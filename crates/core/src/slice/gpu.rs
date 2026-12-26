@@ -7,18 +7,19 @@
 //! coverage accumulation with exact fractional horizontal coverage and
 //! `antialias` sub-scanlines per pixel row.
 //!
-//! The output grey buffer is mapped at creation; the shader writes one `u32`
-//! per pixel (grey in the low byte) and the host reads it back after a
-//! blocking poll. Layers are streamed in order like [`crate::slice::cpu`].
+//! The shader writes one byte per pixel and the host reads the layer back after
+//! a blocking poll. Layers are streamed in order like [`crate::slice::cpu`].
 
 use std::borrow::Cow;
+use std::sync::{Arc, Mutex};
 
 use wgpu::util::DeviceExt;
 
 use crate::error::Error;
 use crate::mesh::Mesh;
 use crate::profile::Resin;
-use crate::slice::geometry::cross_section;
+use crate::slice::cpu::rasterize_layer;
+use crate::slice::geometry::{Segment, cross_section};
 use crate::slice::{JobCtx, Layer, SliceGrid, SliceOptions, layer_sample_z, layer_top_z};
 
 /// Compute shader source. See the module docs for the algorithm.
@@ -59,11 +60,11 @@ fn main(
         return;
     }
     let width = params.width;
-    let cols_per_thread = (width + 255u) / 256u;
-    let c0 = lid * cols_per_thread;
-    if c0 >= width {
-        return;
-    }
+    // A multiple of 4, so no two threads share an output word.
+    let cols_per_thread = (width + 1023u) / 1024u * 4u;
+    // Threads past the last column still collect crossings below, so they get an
+    // empty column range instead of returning early.
+    let c0 = min(lid * cols_per_thread, width);
     let c1 = min(c0 + cols_per_thread, width);
 
     let l = params.subscanlines;
@@ -227,6 +228,7 @@ fn main(
 
     // Write grey for this thread's columns.
     let denom = f32(l);
+    var word = 0u;
     var c = c0;
     loop {
         if c >= c1 {
@@ -239,8 +241,12 @@ fn main(
         } else {
             g = u32(round(covv * 255.0));
         }
-        grey[row * width + c] = g;
+        word |= g << (8u * (c % 4u));
         c = c + 1u;
+        if c % 4u == 0u || c == c1 {
+            grey[row * ((width + 3u) / 4u) + (c - 1u) / 4u] = word;
+            word = 0u;
+        }
     }
 }
 "#;
@@ -273,6 +279,8 @@ pub struct GpuContext {
     pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     adapter_name: String,
+    /// First uncaptured wgpu error (validation, out of memory, lost device).
+    failure: Arc<Mutex<Option<String>>>,
 }
 
 impl GpuContext {
@@ -298,6 +306,7 @@ impl GpuContext {
         // and the caller's Auto mode falls back to CPU.
         let limits = wgpu::Limits {
             max_storage_buffer_binding_size: 512 * 1024 * 1024, // 512 MiB
+            max_buffer_size: 512 * 1024 * 1024,
             ..wgpu::Limits::default()
         };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -309,6 +318,13 @@ impl GpuContext {
             trace: wgpu::Trace::Off,
         }))
         .map_err(|e| Error::Gpu(e.to_string()))?;
+        // wgpu's default handler panics; keep the message so slicing can fail
+        // cleanly (and Auto can fall back to the CPU).
+        let failure = Arc::new(Mutex::new(None));
+        let slot = failure.clone();
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            slot.lock().unwrap().get_or_insert(e.to_string());
+        }));
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("slice-shader"),
@@ -371,7 +387,15 @@ impl GpuContext {
             pipeline,
             bind_group_layout,
             adapter_name,
+            failure,
         })
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        match self.failure.lock().unwrap().take() {
+            Some(message) => Err(Error::Gpu(message)),
+            None => Ok(()),
+        }
     }
 
     /// The selected adapter's name (for logs and benchmark output).
@@ -401,10 +425,11 @@ impl GpuContext {
         let (half_x, half_y) = grid.half_extents();
         let l = opts.antialias;
 
-        // Compute output buffer: one u32 per pixel (grey in the low byte). The
+        // Compute output buffer: one byte per pixel, rows padded to 4 bytes. The
         // shader writes it via STORAGE; each layer's result is copied into a
         // mappable staging buffer for read-back (see below).
-        let grey_bytes = (width as u64) * (height as u64) * 4;
+        let stride = (width as usize).next_multiple_of(4);
+        let grey_bytes = (stride * height as usize) as u64;
         let grey_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("grey-out"),
             size: grey_bytes,
@@ -421,6 +446,7 @@ impl GpuContext {
             mapped_at_creation: false,
         });
 
+        self.check()?;
         let mut produced = 0u32;
         for i in 0..layer_count {
             if ctx.is_cancelled() {
@@ -429,6 +455,14 @@ impl GpuContext {
             let abs = first_layer + i as i64;
             let z = layer_sample_z(abs, resin);
             let segments = cross_section(meshes, z);
+            if crowded(&segments, grid, l) {
+                let mut grey = vec![0u8; width as usize * height as usize];
+                rasterize_layer(&segments, grid, l, &mut grey);
+                sink(Layer::from_grey(i, layer_top_z(abs, resin), width, &grey))?;
+                produced += 1;
+                ctx.report(produced as f32 / layer_count.max(1) as f32);
+                continue;
+            }
 
             // Pack segments as vec4<x0, y0, x1, y1>.
             let mut seg_data: Vec<f32> = Vec::with_capacity(segments.len() * 4 + 4);
@@ -508,21 +542,25 @@ impl GpuContext {
             self.device
                 .poll(wgpu::PollType::wait_indefinitely())
                 .map_err(|e| Error::Gpu(e.to_string()))?;
+            self.check()?;
 
-            // Read back the grey (low byte of each u32) from the staging
+            // Read back the grey from the staging
             // buffer: map for read, copy out, then unmap so the buffer is
             // Idle for the next layer's copy.
             self.map_read_blocking(&staging_buffer)?;
             let grey_view = staging_buffer
                 .get_mapped_range(..)
                 .map_err(|e| Error::Gpu(format!("mapped range: {e:?}")))?;
-            let grey_u32: &[u32] = bytemuck::cast_slice(&grey_view);
-            let mut grey = Vec::with_capacity(grey_u32.len());
-            for &g in grey_u32 {
-                grey.push((g & 0xFF) as u8);
-            }
+            let mut grey = grey_view.to_vec();
             drop(grey_view);
             staging_buffer.unmap();
+            if stride != width as usize {
+                grey = grey
+                    .chunks(stride)
+                    .flat_map(|row| &row[..width as usize])
+                    .copied()
+                    .collect();
+            }
 
             let layer = Layer::from_grey(i, layer_top_z(abs, resin), width, &grey);
             sink(layer)?;
@@ -562,6 +600,34 @@ impl GpuContext {
             }
         }
     }
+}
+
+/// True when some sub-scanline may have more crossings than the shader can hold
+/// (`SH_CROSS`); such layers go to the CPU rasterizer.
+fn crowded(segments: &[Segment], grid: &SliceGrid, l: u32) -> bool {
+    const SH_CROSS: i32 = 256;
+    if segments.len() <= SH_CROSS as usize {
+        return false;
+    }
+    let lines = (grid.height * l) as usize;
+    let mut delta = vec![0i32; lines + 1];
+    let (_, half_y) = grid.half_extents();
+    let line = |y: f32| (half_y - y) / grid.pitch_y * l as f32 - 0.5;
+    for s in segments {
+        let (a, b) = (line(s.y0.max(s.y1)), line(s.y0.min(s.y1)));
+        // Slightly widened, so rounding cannot hide a crossing.
+        let first = (a - 0.01).ceil().clamp(0.0, lines as f32) as usize;
+        let end = ((b + 0.01).floor() + 1.0).clamp(0.0, lines as f32) as usize;
+        if first < end {
+            delta[first] += 1;
+            delta[end] -= 1;
+        }
+    }
+    let mut open = 0;
+    delta.iter().any(|d| {
+        open += d;
+        open > SH_CROSS
+    })
 }
 
 /// Probe for a GPU adapter without creating a device. Returns the adapter

@@ -26,24 +26,36 @@ pub fn rasterize_layer(segments: &[Segment], grid: &SliceGrid, aa: u32, grey: &m
     let mut row_cov = vec![0.0f32; width];
     let width_f = width as f32 - 0.5;
 
-    for row in 0..height {
-        row_cov.fill(0.0);
-        let y_center = grid.row_center_y(row as u32);
-        let y_top = y_center + grid.pitch_y * 0.5;
-
-        for s in 0..l {
-            let y_sub = y_top - (s as f32 + 0.5) / l as f32 * grid.pitch_y;
-
-            // Collect (col_f, winding delta) crossings on this sub-scanline.
-            let mut crossings: Vec<(f32, f32)> = Vec::new();
-            for seg in segments {
-                if seg.crosses_y(y_sub) {
-                    let cx = seg.cross_x(y_sub);
-                    let cf = grid.world_x_to_col(cx);
+    // Crossings `(col_f, winding delta)` per sub-scanline.
+    let mut lines: Vec<Vec<(f32, f32)>> = vec![Vec::new(); height * l];
+    let y_of = |row: usize, s: usize| {
+        let y_top = grid.row_center_y(row as u32) + grid.pitch_y * 0.5;
+        y_top - (s as f32 + 0.5) / l as f32 * grid.pitch_y
+    };
+    for seg in segments {
+        let (a, b) = (grid.world_y_to_row(seg.y0), grid.world_y_to_row(seg.y1));
+        // One spare row on each side absorbs rounding; crosses_y decides.
+        let first = (a.min(b) - 1.0).floor().max(0.0) as usize;
+        let last = (a.max(b) + 2.0).ceil().clamp(0.0, height as f32) as usize;
+        for row in first..last {
+            for s in 0..l {
+                let y = y_of(row, s);
+                if seg.crosses_y(y) {
                     let delta = if seg.upward() { 1.0 } else { -1.0 };
-                    crossings.push((cf, delta));
+                    lines[row * l + s].push((grid.world_x_to_col(seg.cross_x(y)), delta));
                 }
             }
+        }
+    }
+
+    for row in 0..height {
+        if lines[row * l..][..l].iter().all(Vec::is_empty) {
+            grey[row * width..][..width].fill(0);
+            continue;
+        }
+        row_cov.fill(0.0);
+        for s in 0..l {
+            let mut crossings = std::mem::take(&mut lines[row * l + s]);
             crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
 
             // Walk left to right, accumulating winding; fill where non-zero.

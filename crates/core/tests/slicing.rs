@@ -192,3 +192,76 @@ fn layer_count_matches_z_extent() {
     assert_eq!(stats.layer_count, 200, "unexpected layer count");
     assert!(stats.triangles > 0, "scene should have triangles");
 }
+
+/// A row of posts makes more crossings per scanline than the shader holds, and
+/// a 16K screen needs buffers above wgpu's default size limit.
+#[test]
+fn gpu_handles_crowded_rows_and_16k() {
+    let mut scene = Scene::new();
+    for i in 0..300 {
+        let mut post = sslicer_core::cube(0.2);
+        for v in &mut post.vertices {
+            v.x += i as f32 * 0.4 - 60.0;
+        }
+        scene.add("post", post);
+    }
+    let resin = profile::builtin_resins()[0].clone();
+    let printer = profile::builtin_printers()
+        .into_iter()
+        .find(|p| p.id == "elegoo-saturn-4-ultra-16k")
+        .unwrap();
+    let cpu = slice_summaries(&scene, &printer, &resin, Device::Cpu);
+    // 300 posts of 0.2 x 0.2 mm.
+    assert!((cpu[0].0 - 12.0).abs() < 0.1, "area {}", cpu[0].0);
+    if sslicer_core::slice::gpu::probe_adapter().is_err() {
+        return;
+    }
+    let gpu = slice_summaries(&scene, &printer, &resin, Device::Auto);
+    assert!((gpu[0].0 - cpu[0].0).abs() < 0.05);
+}
+
+/// Pixel comparison on a screen whose width does not divide evenly between the
+/// 256 shader threads, with many separate outlines per layer.
+#[test]
+fn gpu_matches_cpu_pixels_on_supported_model() {
+    use sslicer_core::support::{SupportParams, SupportSet, lift};
+    if sslicer_core::slice::gpu::probe_adapter().is_err() {
+        return;
+    }
+    let part = lift(&sslicer_core::uv_sphere(8.0, 48, 24), 5.0);
+    let supports = SupportSet::generate(&part, SupportParams::default())
+        .unwrap()
+        .build(&part);
+    let mut scene = Scene::new();
+    scene.add("part", part);
+    scene.add("supports", supports.mesh);
+    let mut resin = profile::builtin_resins()[0].clone();
+    resin.layer_height = 0.5;
+    let mut printer = profile::builtin_printers()[0].clone();
+    printer.px = [1001, 777];
+    printer.volume_mm = [50.05, 38.85, 100.0];
+    let run = |device| {
+        let mut out = Vec::new();
+        let opts = SliceOptions {
+            device,
+            antialias: 4,
+        };
+        slice(
+            &scene,
+            &printer,
+            &resin,
+            &opts,
+            &JobCtx::new(),
+            &mut |l| {
+                out.push(l.expand(1001));
+                Ok::<(), Error>(())
+            },
+        )
+        .unwrap();
+        out
+    };
+    for (i, (a, b)) in run(Device::Cpu).iter().zip(run(Device::Gpu)).enumerate() {
+        let wrong = a.iter().zip(&b).filter(|(a, b)| a.abs_diff(**b) > 2).count();
+        assert_eq!(wrong, 0, "layer {i}");
+    }
+}

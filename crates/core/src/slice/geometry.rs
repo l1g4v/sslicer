@@ -65,86 +65,32 @@ pub fn cross_section(meshes: &[Mesh], z: f32) -> Vec<Segment> {
     segments
 }
 
-/// Cross-section of a single triangle with the plane `z = height`.
+/// Cross-section of a single triangle with the plane at height `z`.
 ///
-/// Returns 0–3 segments:
-/// - generic (two edges cross): one segment,
-/// - triangle coplanar with the plane: its three edges as a loop,
-/// - touching at a single point: nothing.
-fn triangle_cross_section(a: Vec3, b: Vec3, c: Vec3, z: f32) -> Vec<Segment> {
-    let vs = [a, b, c];
-    let mut pts: Vec<(f32, f32)> = Vec::with_capacity(3);
-    for i in 0..3 {
-        let p = vs[i];
-        let q = vs[(i + 1) % 3];
-        let dp = p.z - z;
-        let dq = q.z - z;
-        // Edge meets the plane unless both endpoints are strictly on one side.
-        if (dp > 0.0 && dq > 0.0) || (dp < 0.0 && dq < 0.0) {
-            continue;
-        }
-        let denom = dp - dq;
-        let t = if denom.abs() > f32::EPSILON {
-            (dp / denom).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let point = p.lerp(q, t);
-        let pt = (point.x, point.y);
-        // Skip duplicates (a vertex on the plane is shared by two edges).
-        if pts
-            .last()
-            .is_none_or(|last| (last.0 - pt.0).abs() > 1e-6 || (last.1 - pt.1).abs() > 1e-6)
-        {
-            pts.push(pt);
+/// Vertices at or above the plane count as above, so a triangle gives one
+/// segment or none, and vertices or faces exactly on the plane need no special
+/// case. Each edge is interpolated from its lower to its upper vertex, so both
+/// triangles sharing it get bit-identical points. Loops therefore close exactly;
+/// a gap of one rounding step would let the fill leak across a whole row.
+fn triangle_cross_section(a: Vec3, b: Vec3, c: Vec3, z: f32) -> Option<Segment> {
+    let (mut up, mut down) = (None, None);
+    for (p, q) in [(a, b), (b, c), (c, a)] {
+        let at = |lo: Vec3, hi: Vec3| Some(lo.lerp(hi, (z - lo.z) / (hi.z - lo.z)));
+        match (p.z >= z, q.z >= z) {
+            (false, true) => up = at(p, q),
+            (true, false) => down = at(q, p),
+            _ => {}
         }
     }
-    // Close the loop: drop a repeated final point.
-    if pts.len() >= 2 {
-        let first = pts[0];
-        let last = pts[pts.len() - 1];
-        if (first.0 - last.0).abs() < 1e-6 && (first.1 - last.1).abs() < 1e-6 {
-            pts.pop();
-        }
-    }
-    match pts.len() {
-        2 => {
-            // Orient the segment to follow the surface winding. The slice
-            // plane is horizontal, so the cross-section line runs along
-            // `normal × ẑ`; order the endpoints to match that direction
-            // (spec section 5). This makes a consistently-oriented closed mesh
-            // yield consistently-directed loops, so reversed-winding inner
-            // shells (cavities) cancel to a hole under the non-zero rule.
-            let want = (b - a).cross(c - b).cross(Vec3::Z);
-            let mut seg = Segment {
-                x0: pts[0].0,
-                y0: pts[0].1,
-                x1: pts[1].0,
-                y1: pts[1].1,
-            };
-            if (seg.x1 - seg.x0) * want.x + (seg.y1 - seg.y0) * want.y < 0.0 {
-                std::mem::swap(&mut seg.x0, &mut seg.x1);
-                std::mem::swap(&mut seg.y0, &mut seg.y1);
-            }
-            vec![seg]
-        }
-        3 => {
-            // Coplanar triangle: emit its three directed edges as a loop, in
-            // vertex order so the loop follows the same winding as the 2-point
-            // case (normal = (b - a) × (c - b)).
-            let mut segs = Vec::with_capacity(3);
-            for i in 0..3 {
-                segs.push(Segment {
-                    x0: pts[i].0,
-                    y0: pts[i].1,
-                    x1: pts[(i + 1) % 3].0,
-                    y1: pts[(i + 1) % 3].1,
-                });
-            }
-            segs
-        }
-        _ => Vec::new(),
-    }
+    // From the rising to the falling edge is `normal × ẑ`, so the loop follows
+    // the surface winding and reversed inner shells read as holes.
+    let (s, e) = (up?, down?);
+    Some(Segment {
+        x0: s.x,
+        y0: s.y,
+        x1: e.x,
+        y1: e.y,
+    })
 }
 
 #[cfg(test)]
@@ -165,6 +111,20 @@ mod tests {
             let vertical = (s.x0 - s.x1).abs() < 1e-4;
             assert!(horizontal || vertical, "segment not axis-aligned: {s:?}");
         }
+    }
+
+    #[test]
+    fn loops_close_exactly() {
+        let t = crate::scene::Transform::rotate(Vec3::new(0.3, 0.5, 0.8), 0.7);
+        let mesh = primitives::uv_sphere(8.0, 48, 24).transformed(&t);
+        let segs = cross_section(&[mesh], 1.234);
+        let bits = |x: f32, y: f32| (x.to_bits(), y.to_bits());
+        let mut starts: Vec<_> = segs.iter().map(|s| bits(s.x0, s.y0)).collect();
+        let mut ends: Vec<_> = segs.iter().map(|s| bits(s.x1, s.y1)).collect();
+        starts.sort();
+        ends.sort();
+        assert!(!segs.is_empty());
+        assert_eq!(starts, ends);
     }
 
     #[test]

@@ -25,6 +25,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use rayon::prelude::*;
+
 use crate::error::Error;
 use crate::mesh::Mesh;
 use crate::profile::{Printer, Resin};
@@ -102,28 +104,15 @@ pub struct Layer {
 impl Layer {
     /// Builds a layer from a grey pixel buffer (row-major, `width * height`).
     pub fn from_grey(index: u32, z_top_mm: f32, width: u32, grey: &[u8]) -> Layer {
-        let height = grey.len() / width.max(1) as usize;
-        let mut runs = Vec::with_capacity(grey.len() / 4 + 1);
-        let width = width as usize;
-        for row in 0..height {
-            let mut run_start = 0;
-            let mut run_value = grey[row * width];
-            for col in 1..width {
-                let v = grey[row * width + col];
-                if v != run_value {
-                    runs.push(Run {
-                        len: (col - run_start) as u32,
-                        value: run_value,
-                    });
-                    run_start = col;
-                    run_value = v;
-                }
-            }
-            runs.push(Run {
-                len: (width - run_start) as u32,
-                value: run_value,
-            });
-        }
+        let runs = grey
+            .par_chunks(width.max(1) as usize)
+            .flat_map_iter(|row| {
+                row.chunk_by(|a, b| a == b).map(|run| Run {
+                    len: run.len() as u32,
+                    value: run[0],
+                })
+            })
+            .collect();
         Layer {
             index,
             z_top_mm,
@@ -454,8 +443,9 @@ where
             }
         },
     };
-    let backend = match &run {
-        BackendRun::Cpu => Backend::Cpu(format!("cpu ({} threads)", rayon::current_num_threads())),
+    let cpu = || Backend::Cpu(format!("cpu ({} threads)", rayon::current_num_threads()));
+    let mut backend = match &run {
+        BackendRun::Cpu => cpu(),
         BackendRun::Gpu(g) => Backend::Gpu(g.adapter_name()),
     };
 
@@ -468,7 +458,44 @@ where
                 cpu::slice_stream(&meshes, &grid, resin, opts, ctx, first, count, sink)?
             }
             BackendRun::Gpu(g) => {
-                g.slice_stream(&meshes, &grid, resin, opts, ctx, first, count, sink)?
+                let (mut done, mut sink_failed) = (0, false);
+                let result = g.slice_stream(
+                    &meshes,
+                    &grid,
+                    resin,
+                    opts,
+                    ctx,
+                    first,
+                    count,
+                    &mut |layer| {
+                        let r = sink(layer);
+                        sink_failed = r.is_err();
+                        done += r.is_ok() as u32;
+                        r
+                    },
+                );
+                match result {
+                    // The GPU gave up part-way: finish the remaining layers on the CPU.
+                    Err(_) if opts.device == Device::Auto && !sink_failed => {
+                        log::warn!("GPU slicing failed at layer {done}; continuing on the CPU");
+                        backend = cpu();
+                        let (from, left) = (first + done as i64, count - done);
+                        done + cpu::slice_stream(
+                            &meshes,
+                            &grid,
+                            resin,
+                            opts,
+                            ctx,
+                            from,
+                            left,
+                            &mut |mut layer| {
+                                layer.index += done;
+                                sink(layer)
+                            },
+                        )?
+                    }
+                    other => other?,
+                }
             }
         }
     };
