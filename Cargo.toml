@@ -28,6 +28,8 @@ wgpu = "30"
 rayon = "1"
 log = "0.4"
 pollster = "1"
+# Booleans, plane split, hull, iso-surfacing
+manifold3d = "0.5"
 # CLI
 clap = { version = "4.6", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png"] }

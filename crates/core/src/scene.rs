@@ -103,6 +103,29 @@ impl SceneObject {
         }
     }
 
+    /// Moves the object by `d` mm.
+    pub fn move_by(&mut self, d: Vec3) {
+        self.transform = Transform::translation(d).then(self.transform);
+    }
+
+    /// Applies `t` (rotation, scale or mirror) about the world-space centre of
+    /// the object's bounding box.
+    pub fn transform_about_center(&mut self, t: Transform) {
+        if let Some(b) = self.world_mesh().bounds() {
+            self.transform = Transform::translation(b.center())
+                .then(t)
+                .then(Transform::translation(-b.center()))
+                .then(self.transform);
+        }
+    }
+
+    /// Rests the object on the plate (Z=0).
+    pub fn drop_to_plate(&mut self) {
+        if let Some(b) = self.world_mesh().bounds() {
+            self.move_by(Vec3::new(0.0, 0.0, -b.min.z));
+        }
+    }
+
     /// The mesh transformed into world space.
     pub fn world_mesh(&self) -> Mesh {
         self.mesh.transformed(&self.transform)

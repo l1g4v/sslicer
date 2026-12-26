@@ -78,6 +78,27 @@ pub enum Error {
         reason: String,
     },
 
+    /// The mesh is not a closed, consistently wound 2-manifold.
+    #[error(
+        "mesh is not manifold ({open_edges} open or misoriented edges, {shared_edges} over-shared edges{detail}); run repair first"
+    )]
+    NotManifold {
+        /// Directed edges without an opposite partner.
+        open_edges: usize,
+        /// Directed edges used more than once.
+        shared_edges: usize,
+        /// Extra context from the geometry kernel.
+        detail: String,
+    },
+
+    /// A model tool was given unusable parameters or cannot produce a result.
+    #[error("{0}")]
+    Prep(String),
+
+    /// No cut plan makes every part fit the build volume.
+    #[error("cannot split model: {0}")]
+    Unsplittable(String),
+
     /// A wgpu operation failed during GPU slicing.
     #[error("GPU slicing failed: {0}")]
     Gpu(String),
@@ -99,7 +120,9 @@ pub enum MeshError {
         index: usize,
     },
     /// A triangle references a vertex index that does not exist.
-    #[error("triangle {triangle} references vertex {index}, but the mesh has only {count} vertices")]
+    #[error(
+        "triangle {triangle} references vertex {index}, but the mesh has only {count} vertices"
+    )]
     IndexOutOfBounds {
         /// Index of the offending triangle.
         triangle: usize,
