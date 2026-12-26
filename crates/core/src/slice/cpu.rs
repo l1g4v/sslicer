@@ -18,12 +18,7 @@ use crate::slice::{JobCtx, Layer, SliceGrid, SliceOptions, layer_sample_z, layer
 /// Rasterize one layer's grey buffer (row-major, `width * height`).
 ///
 /// `segments` are the world-space cross-section segments at the layer's Z.
-pub fn rasterize_layer(
-    segments: &[Segment],
-    grid: &SliceGrid,
-    aa: u32,
-    grey: &mut [u8],
-) {
+pub fn rasterize_layer(segments: &[Segment], grid: &SliceGrid, aa: u32, grey: &mut [u8]) {
     let l = aa.max(1) as usize;
     let width = grid.width as usize;
     let height = grid.height as usize;
@@ -81,11 +76,7 @@ pub fn rasterize_layer(
         for col in 0..width {
             let cov = (row_cov[col] / denom).clamp(0.0, 1.0);
             grey[row * width + col] = if binary {
-                if cov >= 0.5 {
-                    255
-                } else {
-                    0
-                }
+                if cov >= 0.5 { 255 } else { 0 }
             } else {
                 (cov * 255.0).round() as u8
             };
@@ -103,9 +94,7 @@ fn add_interval_coverage(row_cov: &mut [f32], a: f32, b: f32) {
         return;
     }
     let first = ((a - 0.5).floor() + 1.0).max(0.0) as usize;
-    let last = ((b + 0.5).ceil() - 1.0)
-        .min(width as f32 - 1.0)
-        .max(0.0) as usize;
+    let last = ((b + 0.5).ceil() - 1.0).min(width as f32 - 1.0).max(0.0) as usize;
     if first > last {
         return;
     }

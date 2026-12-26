@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/cli"]
+members = ["crates/core", "crates/cli", "vendor/msla/common", "vendor/msla/ctb_format", "vendor/msla/goo_format"]
 
 [workspace.package]
 version = "0.1.0"
@@ -28,6 +28,20 @@ wgpu = "30"
 rayon = "1"
 log = "0.4"
 pollster = "1"
+# Export (spec section 6)
+common = { path = "vendor/msla/common" }
+ctb_format = { path = "vendor/msla/ctb_format" }
+goo_format = { path = "vendor/msla/goo_format" }
+anyhow = "1"
+aes = "0.8.4"
+cbc = "0.1.2"
+sha2 = "0.10.9"
+chrono = "0.4"
+crc32fast = "1.5"
+nalgebra = { version = "0.34.1", features = ["serde-serialize"] }
+rand = "0.10"
+png = "0.18"
+zip = { version = "9", default-features = false }
 # CLI
 clap = { version = "4.6", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png"] }

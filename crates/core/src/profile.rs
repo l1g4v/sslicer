@@ -52,8 +52,10 @@ impl Printer {
 pub enum Format {
     /// Elegoo `.goo` V3.0.
     Goo,
-    /// Chitubox `.ctb` (v4 plain / v5 encrypted).
+    /// Chitubox `.ctb` v4, plain.
     Ctb,
+    /// Chitubox `.ctb` v5, encrypted (Cargo feature `ctb-encrypted`).
+    CtbEncrypted,
     /// Prusa `.sl1`.
     Sl1,
     /// Prusa `.sl1s` (SL1S SPEED).
@@ -116,27 +118,28 @@ impl Motion {
     /// A sensible default two-stage motion (50 µm-class machine).
     pub fn default_two_stage() -> Self {
         Motion {
+            // 60 and 120 mm/min. Retract: fast travel first, slow approach last.
             lift: [
                 Stage {
                     distance_mm: 1.0,
-                    speed_mm_s: 60.0,
+                    speed_mm_s: 1.0,
                     delay_s: 0.0,
                 },
                 Stage {
                     distance_mm: 3.0,
-                    speed_mm_s: 120.0,
+                    speed_mm_s: 2.0,
                     delay_s: 0.0,
                 },
             ],
             retract: [
                 Stage {
-                    distance_mm: 1.0,
-                    speed_mm_s: 120.0,
+                    distance_mm: 3.0,
+                    speed_mm_s: 2.0,
                     delay_s: 0.0,
                 },
                 Stage {
-                    distance_mm: 3.0,
-                    speed_mm_s: 120.0,
+                    distance_mm: 1.0,
+                    speed_mm_s: 1.0,
                     delay_s: 0.0,
                 },
             ],
@@ -172,71 +175,24 @@ pub struct Pwm {
     pub retract_duty: Option<f32>,
 }
 
-/// Built-in printer profiles. Values from spec section 6.2 (UVtools-sourced),
-/// except the two generic entries which are placeholders for unknown machines.
+/// Built-in printer profiles, loaded from `profiles/printers/*.toml` (each file
+/// cites its source). All untested on hardware.
 pub fn builtin_printers() -> Vec<Printer> {
-    vec![
-        Printer {
-            id: "generic-4k".into(),
-            name: "Generic 4K mono (placeholder)".into(),
-            px: [3650, 2048],
-            volume_mm: [97.2, 54.0, 120.0],
-            mirror: [true, false],
-            rotate90: false,
-            formats: vec![Format::Goo, Format::Ctb],
-            film: Film::Fep,
-        },
-        Printer {
-            id: "generic-8k".into(),
-            name: "Generic 8K mono (placeholder)".into(),
-            px: [7680, 4320],
-            volume_mm: [162.0, 91.1, 200.0],
-            mirror: [true, false],
-            rotate90: false,
-            formats: vec![Format::Goo, Format::Ctb],
-            film: Film::Fep,
-        },
-        Printer {
-            id: "elegoo-mars-5-ultra".into(),
-            name: "Elegoo Mars 5 Ultra".into(),
-            px: [8520, 4320],
-            volume_mm: [153.36, 77.76, 165.0],
-            mirror: [true, false],
-            rotate90: false,
-            formats: vec![Format::Goo, Format::Ctb],
-            film: Film::Acf,
-        },
-        Printer {
-            id: "elegoo-saturn-4-ultra-16k".into(),
-            name: "Elegoo Saturn 4 Ultra 16K".into(),
-            px: [15120, 6230],
-            volume_mm: [211.68, 118.37, 220.0],
-            mirror: [true, false],
-            rotate90: false,
-            formats: vec![Format::Goo, Format::Ctb],
-            film: Film::Acf,
-        },
-        Printer {
-            id: "prusa-sl1".into(),
-            name: "Prusa SL1".into(),
-            px: [1440, 2560],
-            volume_mm: [68.04, 120.96, 150.0],
-            mirror: [true, false],
-            rotate90: false,
-            formats: vec![Format::Sl1],
-            film: Film::Fep,
-        },
-        Printer {
-            id: "prusa-sl1s-speed".into(),
-            name: "Prusa SL1S SPEED".into(),
-            px: [1620, 2560],
-            volume_mm: [81.0, 128.0, 150.0],
-            mirror: [true, false],
-            rotate90: false,
-            formats: vec![Format::Sl1s],
-            film: Film::Fep,
-        },
+    [
+        include_str!("../../../profiles/printers/generic-4k.toml"),
+        include_str!("../../../profiles/printers/generic-8k.toml"),
+        include_str!("../../../profiles/printers/elegoo-mars-5-ultra.toml"),
+        include_str!("../../../profiles/printers/elegoo-saturn-4-ultra-16k.toml"),
+        include_str!("../../../profiles/printers/elegoo-saturn-3-ultra.toml"),
+        include_str!("../../../profiles/printers/elegoo-mars-2-pro.toml"),
+        include_str!("../../../profiles/printers/elegoo-saturn-2.toml"),
+        include_str!("../../../profiles/printers/phrozen-sonic-mighty-8k.toml"),
+        include_str!("../../../profiles/printers/prusa-sl1.toml"),
+        include_str!("../../../profiles/printers/prusa-sl1s-speed.toml"),
     ]
+    .iter()
+    .map(|text| toml::from_str(text).expect("built-in printer profile is valid"))
+    .collect()
 }
 
 /// Built-in resin profiles: draft (100 µm), standard (50 µm) and fine (25 µm).

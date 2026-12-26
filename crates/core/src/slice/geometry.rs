@@ -92,9 +92,10 @@ fn triangle_cross_section(a: Vec3, b: Vec3, c: Vec3, z: f32) -> Vec<Segment> {
         let point = p.lerp(q, t);
         let pt = (point.x, point.y);
         // Skip duplicates (a vertex on the plane is shared by two edges).
-        if pts.last().is_none_or(|last| {
-            (last.0 - pt.0).abs() > 1e-6 || (last.1 - pt.1).abs() > 1e-6
-        }) {
+        if pts
+            .last()
+            .is_none_or(|last| (last.0 - pt.0).abs() > 1e-6 || (last.1 - pt.1).abs() > 1e-6)
+        {
             pts.push(pt);
         }
     }

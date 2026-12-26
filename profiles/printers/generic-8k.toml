@@ -1,0 +1,10 @@
+# Source: placeholder, not a real machine; values are sslicer defaults.
+# UNTESTED ON HARDWARE.
+id = "generic-8k"
+name = "Generic 8K mono (placeholder)"
+px = [7680, 4320]
+volume_mm = [162.0, 91.1, 200.0]
+mirror = [true, false]
+rotate90 = false
+formats = ["goo", "ctb"]
+film = "fep"

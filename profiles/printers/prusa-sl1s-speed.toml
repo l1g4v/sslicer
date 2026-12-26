@@ -1,0 +1,11 @@
+# Source: UVtools 7.0.0 print-machines gives the resolution and Z, but lists the display as 128x81 (swapped,
+# giving non-square pixels). 81x128 (50 um square) is used, as in docs/SPEC.md 6.2.
+# UNTESTED ON HARDWARE.
+id = "prusa-sl1s-speed"
+name = "Prusa SL1S SPEED"
+px = [1620, 2560]
+volume_mm = [81.0, 128.0, 150.0]
+mirror = [true, false]
+rotate90 = false
+formats = ["sl1s"]
+film = "fep"

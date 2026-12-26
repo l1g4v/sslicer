@@ -26,7 +26,10 @@ pub struct Mesh {
 impl Mesh {
     /// Builds a mesh from vertex positions and triangle indices.
     pub fn new(vertices: Vec<Vec3>, triangles: Vec<[u32; 3]>) -> Self {
-        Mesh { vertices, triangles }
+        Mesh {
+            vertices,
+            triangles,
+        }
     }
 
     /// Number of vertices.

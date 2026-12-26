@@ -1,0 +1,12 @@
+# Source: resolution and volume from UVtools 7.0.0 `UVtoolsCmd print-machines` (https://github.com/sn4k3/UVtools);
+# mirror from docs/SPEC.md 6.2; film is an assumption for the load model only.
+# .ctb v4: https://mslicer.com/docs/printer-compatibility ("legacy" export)
+# UNTESTED ON HARDWARE.
+id = "elegoo-mars-2-pro"
+name = "Elegoo Mars 2 Pro"
+px = [1620, 2560]
+volume_mm = [82.62, 130.56, 160.0]
+mirror = [true, false]
+rotate90 = false
+formats = ["ctb"]
+film = "fep"

@@ -1,0 +1,12 @@
+# Source: resolution and volume from UVtools 7.0.0 `UVtoolsCmd print-machines` (https://github.com/sn4k3/UVtools);
+# mirror from docs/SPEC.md 6.2; film is an assumption for the load model only.
+# formats: https://mslicer.com/docs/printer-compatibility
+# UNTESTED ON HARDWARE.
+id = "elegoo-saturn-3-ultra"
+name = "Elegoo Saturn 3 Ultra"
+px = [11520, 5120]
+volume_mm = [218.88, 122.88, 260.0]
+mirror = [true, false]
+rotate90 = false
+formats = ["goo"]
+film = "acf"

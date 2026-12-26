@@ -15,6 +15,7 @@
 //! - [`slice`] — the slicing engine. [`slice::slice`] streams run-length-encoded
 //!   grey [`Layer`](slice::Layer)s at printer resolution with anti-aliasing,
 //!   on the GPU (wgpu) with automatic CPU fallback, or on either explicitly.
+//! - [`export`] — `.goo`, `.ctb`, `.sl1` print files (see `docs/EXPORT.md`).
 //! - [`error`] — the [`Error`] type returned by every fallible operation.
 //!
 //! ## Conventions
@@ -55,6 +56,7 @@
 //! ```
 
 pub mod error;
+pub mod export;
 pub mod mesh;
 pub mod profile;
 pub mod scene;
@@ -67,6 +69,4 @@ pub use mesh::import::{import_3mf, import_obj, import_scene, import_stl};
 pub use mesh::primitives::{cube, hollow_box, uv_sphere};
 pub use profile::{Printer, Resin};
 pub use scene::{Scene, SceneObject, Transform};
-pub use slice::{
-    Backend, Device, JobCtx, Layer, Run, SliceGrid, SliceOptions, SliceStats, slice,
-};
+pub use slice::{Backend, Device, JobCtx, Layer, Run, SliceGrid, SliceOptions, SliceStats, slice};

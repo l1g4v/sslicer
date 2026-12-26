@@ -1,0 +1,20 @@
+[package]
+name = "ctb_format"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[features]
+encrypted = ["dep:aes", "dep:cbc", "dep:sha2"]
+
+[dependencies]
+common.workspace = true
+anyhow.workspace = true
+image.workspace = true
+nalgebra.workspace = true
+rayon.workspace = true
+serde.workspace = true
+aes = { workspace = true, optional = true }
+cbc = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }

@@ -19,9 +19,7 @@ use crate::error::Error;
 use crate::mesh::Mesh;
 use crate::profile::Resin;
 use crate::slice::geometry::cross_section;
-use crate::slice::{
-    JobCtx, Layer, SliceGrid, SliceOptions, layer_sample_z, layer_top_z,
-};
+use crate::slice::{JobCtx, Layer, SliceGrid, SliceOptions, layer_sample_z, layer_top_z};
 
 /// Compute shader source. See the module docs for the algorithm.
 const SHADER: &str = r#"
@@ -282,16 +280,13 @@ impl GpuContext {
     /// build the compute pipeline. Returns [`Error::NoGpuAdapter`] when no
     /// adapter is available.
     pub fn new() -> Result<GpuContext, Error> {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(
-            &wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter: false,
-                compatible_surface: None::<&wgpu::Surface<'static>>,
-                apply_limit_buckets: false,
-            },
-        ))
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None::<&wgpu::Surface<'static>>,
+            apply_limit_buckets: false,
+        }))
         .map_err(|e| Error::NoGpuAdapter {
             reason: e.to_string(),
         })?;
@@ -305,66 +300,60 @@ impl GpuContext {
             max_storage_buffer_binding_size: 512 * 1024 * 1024, // 512 MiB
             ..wgpu::Limits::default()
         };
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("sslicer-slice"),
-                required_features: wgpu::Features::empty(),
-                required_limits: limits,
-                experimental_features: Default::default(),
-                memory_hints: Default::default(),
-                trace: wgpu::Trace::Off,
-            },
-        ))
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("sslicer-slice"),
+            required_features: wgpu::Features::empty(),
+            required_limits: limits,
+            experimental_features: Default::default(),
+            memory_hints: Default::default(),
+            trace: wgpu::Trace::Off,
+        }))
         .map_err(|e| Error::Gpu(e.to_string()))?;
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("slice-shader"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SHADER)),
         });
-        let bind_group_layout = device.create_bind_group_layout(
-            &wgpu::BindGroupLayoutDescriptor {
-                label: Some("slice-bgl"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("slice-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
                     },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
                     },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: false },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
                     },
-                ],
-            },
-        );
-        let pipeline_layout = device.create_pipeline_layout(
-            &wgpu::PipelineLayoutDescriptor {
-                label: Some("slice-pl"),
-                bind_group_layouts: &[Some(&bind_group_layout)],
-                immediate_size: 0,
-            },
-        );
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("slice-pl"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("slice-pipeline"),
             layout: Some(&pipeline_layout),
@@ -449,13 +438,13 @@ impl GpuContext {
             if seg_data.is_empty() {
                 seg_data.extend_from_slice(&[0.0; 4]);
             }
-            let seg_buffer = self.device.create_buffer_init(
-                &wgpu::util::BufferInitDescriptor {
+            let seg_buffer = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("segments"),
                     contents: bytemuck::cast_slice(&seg_data),
                     usage: wgpu::BufferUsages::STORAGE,
-                },
-            );
+                });
 
             let params = SliceParams {
                 width,
@@ -498,9 +487,11 @@ impl GpuContext {
                 ],
             });
 
-            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("slice-enc"),
-            });
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("slice-enc"),
+                });
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("slice-pass"),
@@ -556,8 +547,7 @@ impl GpuContext {
         loop {
             match rx.recv_timeout(std::time::Duration::from_millis(5)) {
                 Ok(res) => {
-                    return res
-                        .map_err(|e| Error::Gpu(format!("map_async read: {e:?}")));
+                    return res.map_err(|e| Error::Gpu(format!("map_async read: {e:?}")));
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(Error::Gpu(
@@ -579,16 +569,13 @@ impl GpuContext {
 /// [`crate::slice::resolve_backend`] and by the CLI to log the selected
 /// device.
 pub fn probe_adapter() -> Result<String, Error> {
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(
-        &wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: None::<&wgpu::Surface<'static>>,
-            apply_limit_buckets: false,
-        },
-    ))
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        force_fallback_adapter: false,
+        compatible_surface: None::<&wgpu::Surface<'static>>,
+        apply_limit_buckets: false,
+    }))
     .map_err(|e| Error::NoGpuAdapter {
         reason: e.to_string(),
     })?;
