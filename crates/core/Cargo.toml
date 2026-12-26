@@ -22,4 +22,4 @@ log = { workspace = true }
 pollster = { workspace = true }
 
 [dev-dependencies]
-# (tests use the library only; no extra dev deps needed)
+# (no extra dev deps needed; rayon/toml/glam come from [dependencies])

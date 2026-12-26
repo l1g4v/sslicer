@@ -1,0 +1,249 @@
+use glam::Vec3;
+use sslicer_core::support::geom::{append, frustum};
+use sslicer_core::support::*;
+use sslicer_core::{Mesh, cube, uv_sphere};
+
+fn boxed(min: Vec3, max: Vec3) -> Mesh {
+    let s = max - min;
+    let unit = cube(1.0);
+    let v = unit
+        .vertices
+        .iter()
+        .map(|v| min + (*v + Vec3::new(0.5, 0.5, 0.0)) * s)
+        .collect();
+    Mesh::new(v, unit.triangles)
+}
+
+fn join(parts: &[Mesh]) -> Mesh {
+    let mut m = Mesh::default();
+    for p in parts {
+        append(&mut m, p);
+    }
+    m
+}
+
+fn flat() -> Mesh {
+    boxed(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 2.0))
+}
+
+fn arch() -> Mesh {
+    join(&[
+        boxed(Vec3::new(-19.0, -4.0, 0.0), Vec3::new(-15.0, 4.0, 15.0)),
+        boxed(Vec3::new(15.0, -4.0, 0.0), Vec3::new(19.0, 4.0, 15.0)),
+        boxed(Vec3::new(-19.0, -4.0, 14.9), Vec3::new(19.0, 4.0, 18.0)),
+    ])
+}
+
+fn sphere() -> Mesh {
+    uv_sphere(10.0, 64, 32)
+}
+
+fn floating() -> Mesh {
+    join(&[
+        boxed(Vec3::new(-10.0, -3.0, 0.0), Vec3::new(-4.0, 3.0, 6.0)),
+        boxed(Vec3::new(0.0, -3.0, 4.0), Vec3::new(6.0, 3.0, 9.0)),
+        boxed(Vec3::new(10.0, -1.0, 9.0), Vec3::new(11.0, 0.0, 10.0)),
+        boxed(Vec3::new(-2.0, 8.0, 12.0), Vec3::new(1.0, 11.0, 13.0)),
+    ])
+}
+
+/// Sphere cluster with 1 mm limbs.
+fn organic() -> Mesh {
+    let at = |m: Mesh, c: Vec3| Mesh::new(m.vertices.iter().map(|v| *v + c).collect(), m.triangles);
+    let hubs = [
+        Vec3::new(0.0, 0.0, 8.0),
+        Vec3::new(7.0, 2.0, 12.0),
+        Vec3::new(-6.0, -3.0, 13.0),
+        Vec3::new(1.0, 6.0, 17.0),
+    ];
+    let mut m = join(&hubs.map(|c| at(uv_sphere(3.5, 32, 16), c)));
+    for (a, b) in [(0, 1), (0, 2), (0, 3)] {
+        frustum(&mut m, hubs[a], hubs[b], 0.5, 0.5, 12);
+    }
+    frustum(
+        &mut m,
+        hubs[2],
+        hubs[2] + Vec3::new(-6.0, 0.0, -5.0),
+        0.5,
+        0.5,
+        12,
+    );
+    m
+}
+
+fn models() -> [(&'static str, Mesh); 5] {
+    [
+        ("flat", flat()),
+        ("arch", arch()),
+        ("sphere", sphere()),
+        ("islands", floating()),
+        ("organic", organic()),
+    ]
+}
+
+fn run(model: &Mesh, mode: Mode) -> (SupportSet, Supports, Report, Mesh) {
+    let params = SupportParams {
+        mode,
+        ..Default::default()
+    };
+    let part = lift(model, params.z_lift_mm);
+    let set = SupportSet::generate(&part, params).unwrap();
+    let sup = set.build(&part);
+    let report = validate(&part, &set, &sup);
+    (set, sup, report, part)
+}
+
+/// Acceptance: no unsupported island (or it is reported), no collisions; plus
+/// the comparison table against the uniform-grid baseline.
+#[test]
+fn acceptance_and_baseline_table() {
+    println!(
+        "model    mode     anchors volume_mm3 islands minima weak unrouted collisions lattice"
+    );
+    for (name, model) in models() {
+        for mode in [Mode::Grid, Mode::Tree, Mode::Auto] {
+            let (_, sup, r, _) = run(&model, mode);
+            println!(
+                "{name:<8} {:<8} {:>7} {:>10.1} {:>7} {:>6} {:>4} {:>8} {:>10} {}",
+                format!("{mode:?}"),
+                r.anchor_count,
+                r.support_volume_mm3,
+                r.islands.len(),
+                r.unsupported_minima.len(),
+                r.weak_layers.len(),
+                r.unrouted.len(),
+                r.collisions.len(),
+                sup.lattice
+            );
+            for u in r.unrouted.iter().take(6) {
+                println!("  unrouted {:?}", u.pos);
+            }
+            for w in &r.weak_layers {
+                println!("  weak {w:?}");
+            }
+            if mode != Mode::Grid {
+                assert!(r.islands.is_empty(), "{name} {mode:?}: {:?}", r.islands);
+                assert!(
+                    r.collisions.is_empty(),
+                    "{name} {mode:?}: {:?}",
+                    r.collisions
+                );
+                assert!(r.anchor_count > 0);
+                assert!(
+                    r.unsupported_minima.is_empty(),
+                    "{name} {mode:?}: {:?}",
+                    r.unsupported_minima
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn deterministic_across_thread_counts() {
+    let once = |threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(|| {
+                let (set, sup, ..) = run(&organic(), Mode::Auto);
+                (set, sup.mesh)
+            })
+    };
+    assert!(once(1) == once(4));
+}
+
+#[test]
+fn unsupportable_island_is_reported() {
+    let part = lift(&floating(), 5.0);
+    let mut set = SupportSet::new(SupportParams::default());
+    set.zones.push(Region::ALL);
+    set.regenerate(&part, Region::ALL).unwrap();
+    let sup = set.build(&part);
+    assert_eq!(validate(&part, &set, &sup).islands.len(), 4);
+}
+
+#[test]
+fn regenerate_keeps_manual_edits() {
+    let part = lift(&flat(), 5.0);
+    let mut set = SupportSet::generate(&part, SupportParams::default()).unwrap();
+    let left = Region {
+        min: Vec3::new(-30.0, -30.0, 0.0),
+        max: Vec3::new(0.0, 30.0, 30.0),
+    };
+    let manual = set.add(Vec3::new(-5.3, 0.3, 5.0));
+    let moved = set.select(left)[0];
+    set.move_anchor(moved, Vec3::new(-7.1, 1.1, 5.0));
+    let gone = set.select(left)[5];
+    let gone_pos = set.get_mut(gone).unwrap().pos;
+    set.delete(gone);
+    let right: Vec<Anchor> = set
+        .anchors
+        .iter()
+        .filter(|a| a.pos.x > 0.0)
+        .cloned()
+        .collect();
+    set.set_tip(right[0].id, Some(0.5));
+
+    set.regenerate(&part, left).unwrap();
+
+    assert!(set.anchors.iter().any(|a| a.id == manual));
+    assert!(set.anchors.iter().any(|a| a.id == moved && a.pos.x == -7.1));
+    assert!(!set.anchors.iter().any(|a| a.pos.distance(gone_pos) < 0.5));
+    for a in &right[1..] {
+        assert!(set.anchors.contains(a));
+    }
+    assert!(
+        set.anchors
+            .iter()
+            .any(|a| a.id == right[0].id && a.tip_diameter == Some(0.5))
+    );
+    // Round-trips through TOML.
+    let text = toml::to_string(&set).unwrap();
+    assert_eq!(toml::from_str::<SupportSet>(&text).unwrap(), set);
+}
+
+#[test]
+fn presets_and_modes_validate() {
+    for preset in [Preset::Light, Preset::Medium, Preset::Heavy] {
+        SupportParams::preset(preset).validate().unwrap();
+    }
+    // High enough for the scaffold to exist.
+    let params = SupportParams {
+        z_lift_mm: 30.0,
+        ..Default::default()
+    };
+    let part = lift(&flat(), params.z_lift_mm);
+    let set = SupportSet::generate(&part, params).unwrap();
+    let sup = set.build(&part);
+    let r = validate(&part, &set, &sup);
+    println!(
+        "lattice flat z30: {} anchors, {:.1} mm3, unrouted {}",
+        r.anchor_count,
+        r.support_volume_mm3,
+        r.unrouted.len()
+    );
+    assert!(sup.lattice);
+    assert!(
+        sup.struts
+            .iter()
+            .any(|s| s.a.z != s.b.z && s.a.x != s.b.x && s.a.y == s.b.y)
+    );
+    assert!(
+        r.islands.is_empty() && r.collisions.is_empty(),
+        "{:?} {:?}",
+        r.islands.len(),
+        r.collisions.len()
+    );
+
+    for mode in [Mode::Bar, Mode::Lattice] {
+        let (_, _, r, _) = run(&flat(), mode);
+        assert!(r.islands.is_empty() && r.collisions.is_empty(), "{mode:?}");
+    }
+    let bad = SupportParams {
+        tip_diameter_mm: 2.0,
+        ..Default::default()
+    };
+    assert!(SupportSet::generate(&cube(5.0), bad).is_err());
+}

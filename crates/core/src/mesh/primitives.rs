@@ -80,7 +80,7 @@ pub fn uv_sphere(radius: f32, segments: usize, rings: usize) -> Mesh {
     for seg in 0..segments {
         let a = 1 + seg;
         let b = 1 + (seg + 1) % segments;
-        triangles.push([0, b, a]);
+        triangles.push([0, a, b]);
     }
     // Middle quads as two triangles each.
     for ring in 1..rings - 1 {
@@ -91,8 +91,8 @@ pub fn uv_sphere(radius: f32, segments: usize, rings: usize) -> Mesh {
             let b = ring_start + (seg + 1) % segments;
             let c = next_start + (seg + 1) % segments;
             let d = next_start + seg;
-            triangles.push([a, b, c]);
-            triangles.push([a, c, d]);
+            triangles.push([a, c, b]);
+            triangles.push([a, d, c]);
         }
     }
     // Bottom cap fan.
@@ -100,7 +100,7 @@ pub fn uv_sphere(radius: f32, segments: usize, rings: usize) -> Mesh {
     for seg in 0..segments {
         let a = last_ring_start + seg;
         let b = last_ring_start + (seg + 1) % segments;
-        triangles.push([bottom_pole, a, b]);
+        triangles.push([bottom_pole, b, a]);
     }
     Mesh::new(
         vertices,

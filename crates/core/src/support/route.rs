@@ -1,0 +1,638 @@
+//! Turns anchors into geometry: heads, bar/tree shafts, lattice, bracing, base.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use glam::{Vec2, Vec3};
+
+use super::geom::{Bvh, append, base_plate, frustum, hull};
+use super::{Anchor, Cross, Mode, SupportParams, Supports, Unrouted};
+use crate::mesh::{Mesh, primitives::uv_sphere};
+
+/// One cylindrical member from `a` to `b` (`a` is the upper end for shafts).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Strut {
+    pub a: Vec3,
+    pub b: Vec3,
+    pub radius: f32,
+    /// True when `b` intentionally touches the part (landing).
+    pub lands: bool,
+}
+
+const LINK: f32 = 10.0;
+const BRANCH_MAX: f32 = 10.0;
+
+struct Router<'a> {
+    bvh: &'a Bvh,
+    p: &'a SupportParams,
+    struts: Vec<Strut>,
+    /// Ball joints: (centre, radius).
+    joints: Vec<(Vec3, f32)>,
+    feet: Vec<Vec2>,
+}
+
+impl Router<'_> {
+    fn base(&self) -> f32 {
+        self.p.base_height_mm
+    }
+
+    fn radius(&self) -> f32 {
+        self.p.strut_diameter_mm / 2.0
+    }
+
+    /// Capsule clear of the part, preferring the full clearance.
+    fn clear(&self, a: Vec3, b: Vec3, r: f32) -> bool {
+        !self.bvh.capsule_hits(a, b, r + self.p.clearance_mm) && !self.bvh.inside((a + b) * 0.5)
+    }
+
+    fn tight(&self, a: Vec3, b: Vec3, r: f32) -> bool {
+        !self.bvh.capsule_hits(a, b, r + 0.05) && !self.bvh.inside((a + b) * 0.5)
+    }
+
+    fn push(&mut self, a: Vec3, b: Vec3, radius: f32) {
+        self.struts.push(Strut {
+            a,
+            b,
+            radius,
+            lands: false,
+        });
+    }
+
+    fn foot(&mut self, at: Vec3) {
+        self.feet.push(at.truncate());
+    }
+
+    /// Head direction and end joint for an anchor, or `None` when it cannot fit.
+    fn head(&self, a: &Anchor) -> Option<(Vec3, Vec3)> {
+        let p = self.p;
+        let down = Vec3::NEG_Z;
+        let mut n = a.normal.normalize_or(down);
+        // "Normal as needed": at most 60 degrees from straight down.
+        if n.angle_between(down) > 60f32.to_radians() {
+            let side = Vec3::new(n.x, n.y, 0.0).normalize_or_zero();
+            n = (down * 0.5 + side * 0.75f32.sqrt()).normalize();
+        }
+        let tip_r = a.tip_diameter.unwrap_or(p.tip_diameter_mm) / 2.0;
+        let base_r = (p.tip_base_diameter_mm / 2.0).max(tip_r);
+        for scale in [1.0f32, 0.6, 0.35] {
+            for dir in [n, down] {
+                let start = a.pos - dir * p.tip_depth_mm;
+                let end = a.pos + dir * p.tip_length_mm * scale;
+                if end.z < self.base() {
+                    continue;
+                }
+                // Outside the contact zone the cone must not touch the part.
+                let ok = (3..=8).all(|i| {
+                    let t = i as f32 / 8.0;
+                    let q = a.pos.lerp(end, t);
+                    let r = tip_r + (base_r - tip_r) * t;
+                    !self.bvh.capsule_hits(q, q, r * 0.9) && !self.bvh.inside(q)
+                });
+                if ok {
+                    return Some((start, end));
+                }
+            }
+        }
+        None
+    }
+
+    /// Straight down, else jog sideways, else land on the part.
+    fn drop_to_plate(&mut self, from: Vec3, r: f32) -> bool {
+        let base = self.base();
+        let down = |s: &Self, q: Vec3, clear: bool| {
+            let end = Vec3::new(q.x, q.y, base);
+            if clear {
+                s.clear(q, end, r)
+            } else {
+                s.tight(q, end, r)
+            }
+        };
+        for clear in [true, false] {
+            if down(self, from, clear) {
+                let end = Vec3::new(from.x, from.y, base);
+                self.push(from, end, r);
+                self.foot(end);
+                return true;
+            }
+            for dist in [1.5f32, 3.0, 5.0, 8.0, 12.0] {
+                for i in 0..16 {
+                    let o = Vec2::from_angle(std::f32::consts::TAU * i as f32 / 16.0) * dist;
+                    let knee = from + o.extend(-dist);
+                    let ok = knee.z > base
+                        && if clear {
+                            self.clear(from, knee, r)
+                        } else {
+                            self.tight(from, knee, r)
+                        };
+                    if ok && down(self, knee, clear) {
+                        let end = Vec3::new(knee.x, knee.y, base);
+                        self.push(from, knee, r);
+                        self.push(knee, end, r);
+                        self.joints.push((knee, r));
+                        self.foot(end);
+                        return true;
+                    }
+                }
+            }
+        }
+        if self.p.allow_part_landing {
+            let hit = self
+                .bvh
+                .vertical_hits(from.x, from.y)
+                .into_iter()
+                .rev()
+                .find(|(z, n)| *z < from.z - 0.5 && n.z > 0.0);
+            if let Some((z, _)) = hit {
+                let end = Vec3::new(from.x, from.y, z - self.p.tip_depth_mm);
+                let neck = Vec3::new(from.x, from.y, (z + self.p.tip_length_mm).min(from.z));
+                if neck.distance(from) < 1e-3 || self.tight(from, neck, r) {
+                    if neck.distance(from) >= 1e-3 {
+                        self.push(from, neck, r);
+                    }
+                    self.struts.push(Strut {
+                        a: neck,
+                        b: end,
+                        radius: self.p.tip_diameter_mm,
+                        lands: true,
+                    });
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Greedy highest-first merging (spec 4.3). Returns ids that could not be routed.
+    fn trees(&mut self, heads: &[(u32, Vec3)], merge: bool) -> Vec<u32> {
+        struct Node {
+            p: Vec3,
+            r: f32,
+            ids: Vec<u32>,
+            live: bool,
+        }
+        let r0 = self.radius();
+        let mut nodes: Vec<Node> = heads
+            .iter()
+            .map(|&(id, p)| Node {
+                p,
+                r: r0,
+                ids: vec![id],
+                live: true,
+            })
+            .collect();
+        // Queue ordered by height; ties go to the lower node index.
+        let order = |n: &Node, i: usize| (std::cmp::Reverse((n.p.z * 1000.0) as i64), i);
+        let mut queue: BTreeSet<_> = nodes.iter().enumerate().map(|(i, n)| order(n, i)).collect();
+        let mut failed = Vec::new();
+        while let Some((_, i)) = queue.pop_first() {
+            if !nodes[i].live {
+                continue;
+            }
+            nodes[i].live = false;
+            let a = nodes[i].p;
+            let mut options: Vec<(f32, usize, Vec3)> = Vec::new();
+            if merge {
+                for (j, n) in nodes.iter().enumerate() {
+                    let d = a.truncate().distance(n.p.truncate());
+                    if !n.live || d > LINK {
+                        continue;
+                    }
+                    // 45 degrees at most: drop at least half the horizontal gap.
+                    let z = (a.z - d / 2.0).min(n.p.z - d / 2.0) - 0.01;
+                    let m = ((a.truncate() + n.p.truncate()) / 2.0).extend(z);
+                    let cost = a.distance(m) + n.p.distance(m) + (z - self.base());
+                    let apart = (a.z - self.base()) + (n.p.z - self.base());
+                    if z > self.base() + self.p.foot_height_mm && cost < apart {
+                        options.push((cost - apart, j, m));
+                    }
+                }
+                options.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            }
+            let mut merged = false;
+            for (_, j, m) in options {
+                let r = (nodes[i].r.powi(2) + nodes[j].r.powi(2))
+                    .sqrt()
+                    .min(2.0 * r0);
+                let (b, ra, rb) = (nodes[j].p, nodes[i].r, nodes[j].r);
+                let base = self.base();
+                if self.clear(a, m, ra)
+                    && self.clear(b, m, rb)
+                    && self.clear(m, Vec3::new(m.x, m.y, base), r)
+                {
+                    self.push(a, m, ra);
+                    self.push(b, m, rb);
+                    self.joints.push((m, r));
+                    nodes[j].live = false;
+                    let mut ids = nodes[i].ids.clone();
+                    ids.extend_from_slice(&nodes[j].ids);
+                    nodes.push(Node {
+                        p: m,
+                        r,
+                        ids,
+                        live: true,
+                    });
+                    queue.insert(order(nodes.last().expect("pushed"), nodes.len() - 1));
+                    merged = true;
+                    break;
+                }
+            }
+            if !merged && !self.drop_to_plate(a, nodes[i].r) {
+                failed.extend_from_slice(&nodes[i].ids);
+            }
+        }
+        failed
+    }
+
+    /// Crossed 45-degree braces between nearby vertical shafts.
+    fn brace(&mut self) {
+        if self.p.cross == Cross::Off {
+            return;
+        }
+        let base = self.base();
+        let shafts: Vec<Strut> = self
+            .struts
+            .iter()
+            .filter(|s| (s.b.z - base).abs() < 1e-3 && s.a.truncate() == s.b.truncate())
+            .copied()
+            .collect();
+        let at: Vec<Vec2> = shafts.iter().map(|s| s.a.truncate()).collect();
+        let near = |i: usize| {
+            let mut v: Vec<(f32, usize)> = (0..at.len())
+                .filter(|&j| j != i)
+                .map(|j| (at[i].distance(at[j]), j))
+                .filter(|&(d, _)| d <= LINK && d > 0.1)
+                .collect();
+            v.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            v
+        };
+        let mut links = BTreeSet::new();
+        let mut link = |i: usize, j: usize| links.insert((i.min(j), i.max(j)));
+        match self.p.cross {
+            Cross::Min2 => {
+                for i in 0..at.len() {
+                    for (_, j) in near(i).into_iter().take(2) {
+                        link(i, j);
+                    }
+                }
+            }
+            Cross::Mst => {
+                // Kruskal over links shorter than LINK.
+                let mut all: Vec<(f32, usize, usize)> = (0..at.len())
+                    .flat_map(|i| {
+                        near(i)
+                            .into_iter()
+                            .filter(move |&(_, j)| j > i)
+                            .map(move |(d, j)| (d, i, j))
+                    })
+                    .collect();
+                all.sort_by(|a, b| a.0.total_cmp(&b.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+                let mut set: Vec<usize> = (0..at.len()).collect();
+                for (_, i, j) in all {
+                    let (a, b) = (find(&mut set, i), find(&mut set, j));
+                    if a != b {
+                        set[a] = b;
+                        link(i, j);
+                    }
+                }
+            }
+            Cross::Border => {
+                let h = hull(at.clone());
+                for k in 0..h.len() {
+                    let find_at = |p: Vec2| at.iter().position(|q| *q == p);
+                    if let (Some(i), Some(j)) = (find_at(h[k]), find_at(h[(k + 1) % h.len()])) {
+                        link(i, j);
+                    }
+                }
+            }
+            Cross::Off => {}
+        }
+        for (i, j) in links {
+            let d = at[i].distance(at[j]);
+            let top = shafts[i].a.z.min(shafts[j].a.z);
+            let mut z = base + 3.0;
+            let mut flip = false;
+            while z + d <= top {
+                let (lo, hi) = if flip { (j, i) } else { (i, j) };
+                let (a, b) = (at[lo].extend(z), at[hi].extend(z + d));
+                let r = self.radius() * 0.7;
+                if self.clear(a, b, r) {
+                    self.push(a, b, r);
+                }
+                flip = !flip;
+                z += LINK.max(d);
+            }
+        }
+    }
+
+    /// Tango "smart support": crossed diamonds (spec 3.2). Returns unserved heads.
+    fn lattice(&mut self, heads: &[(u32, Vec3)]) -> Vec<(u32, Vec3)> {
+        let p = self.p;
+        let half = p.diamond_width_mm / 2.0;
+        let rise = half * p.diamond_angle_deg.to_radians().tan();
+        let (base, r) = (self.base(), self.radius());
+        let pos = |n: [i32; 3]| {
+            Vec3::new(
+                n[0] as f32 * half,
+                n[1] as f32 * half,
+                base + n[2] as f32 * rise,
+            )
+        };
+        // Tips to nodes: highest reachable node, branch at most 45 degrees from vertical.
+        let mut tips: Vec<(u32, Vec3, [i32; 3])> = Vec::new();
+        let mut rest = Vec::new();
+        let mut load: BTreeMap<[i32; 3], u32> = BTreeMap::new();
+        for &(id, h) in heads {
+            let (ci, cj) = ((h.x / half).round() as i32, (h.y / half).round() as i32);
+            let reach = (BRANCH_MAX / half).ceil() as i32;
+            let top = ((h.z - base) / rise).floor() as i32;
+            let mut options = Vec::new();
+            for i in ci - reach..=ci + reach {
+                for j in cj - reach..=cj + reach {
+                    for k in (1..=top).rev() {
+                        if (i + j + k).rem_euclid(2) != 0 {
+                            continue;
+                        }
+                        let q = pos([i, j, k]);
+                        let dz = h.z - q.z;
+                        let flat = h.truncate().distance(q.truncate());
+                        if h.distance(q) <= BRANCH_MAX && flat <= dz + 1e-3 {
+                            options.push((h.distance(q), [i, j, k]));
+                        }
+                    }
+                }
+            }
+            options.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            let pick = options
+                .into_iter()
+                .find(|(_, n)| load.get(n).copied().unwrap_or(0) < 6 && self.tight(h, pos(*n), r));
+            match pick {
+                Some((_, n)) => {
+                    *load.entry(n).or_default() += 1;
+                    tips.push((id, h, n));
+                }
+                None => rest.push((id, h)),
+            }
+        }
+        if tips.is_empty() {
+            return rest;
+        }
+        // Occupied cells (side `diamond_width`) and their top level.
+        let mut cells: BTreeMap<(i32, i32), i32> = BTreeMap::new();
+        for (_, _, n) in &tips {
+            let c = (n[0].div_euclid(2), n[1].div_euclid(2));
+            let t = cells.entry(c).or_insert(0);
+            *t = (*t).max(n[2] + n[2] % 2);
+        }
+        // Widening: one more ring for every `ratio` diamonds below the top.
+        let step = 2 * p.height_width_ratio as i32;
+        let mut ring = cells.clone();
+        for _ in 0..p.max_extend {
+            let mut next = BTreeMap::new();
+            for (&(x, y), &t) in &ring {
+                for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                    let c = (x + dx, y + dy);
+                    if t > step && !cells.contains_key(&c) {
+                        let e = next.entry(c).or_insert(0);
+                        *e = (t - step).max(*e);
+                    }
+                }
+            }
+            cells.extend(next.iter().map(|(k, v)| (*k, *v)));
+            ring = next;
+        }
+        let mut edges: BTreeSet<([i32; 3], [i32; 3])> = BTreeSet::new();
+        for (&(cx, cy), &top) in &cells {
+            let (i0, j0) = (2 * cx, 2 * cy);
+            for k in 0..top {
+                // Diagonals on the four faces of the cell.
+                for u in 0..2 {
+                    let faces = [
+                        ([i0 + u, j0], [1, 0]),
+                        ([i0 + u, j0 + 2], [1, 0]),
+                        ([i0, j0 + u], [0, 1]),
+                        ([i0 + 2, j0 + u], [0, 1]),
+                    ];
+                    for ([i, j], [di, dj]) in faces {
+                        let lo_here = (i + j + k).rem_euclid(2) == 0;
+                        let a = [i, j, k + i32::from(!lo_here)];
+                        let b = [i + di, j + dj, k + i32::from(lo_here)];
+                        edges.insert((a, b));
+                    }
+                }
+            }
+            // Columns at the corners.
+            for (i, j) in [(i0, j0), (i0 + 2, j0), (i0, j0 + 2), (i0 + 2, j0 + 2)] {
+                for k in ((i + j).rem_euclid(2)..=top - 2).step_by(2) {
+                    edges.insert(([i, j, k], [i, j, k + 2]));
+                }
+            }
+        }
+        edges.retain(|&(a, b)| self.clear(pos(a), pos(b), r));
+        let needed: Vec<[i32; 3]> = tips.iter().map(|t| t.2).collect();
+        // Simplify: drop interior members low down, but never disconnect a tip.
+        if p.simplify_level >= 2 {
+            let top = cells.values().copied().max().unwrap_or(0);
+            let inner_col = |i: i32, j: i32| {
+                i % 2 == 0
+                    && j % 2 == 0
+                    && [(0, 0), (-1, 0), (0, -1), (-1, -1)]
+                        .iter()
+                        .all(|(dx, dy)| cells.contains_key(&(i / 2 + dx, j / 2 + dy)))
+            };
+            let interior = |i: i32, j: i32| {
+                let (x, y) = (i.div_euclid(2), j.div_euclid(2));
+                [(-1, 0), (1, 0), (0, -1), (0, 1)]
+                    .iter()
+                    .all(|(dx, dy)| cells.contains_key(&(x + dx, y + dy)))
+            };
+            let mut thin = edges.clone();
+            thin.retain(|&(a, b)| {
+                let column = a[0] == b[0] && a[1] == b[1];
+                if !column {
+                    !(b[2].max(a[2]) <= top / 2 && interior(a[0].min(b[0]), a[1].min(b[1])))
+                } else {
+                    !(p.simplify_level >= 3
+                        && b[2] <= top * 2 / 3
+                        && inner_col(a[0], a[1])
+                        && (a[0] / 2 + a[1] / 2) % 2 != 0)
+                }
+            });
+            let ok = grounded(&thin);
+            if needed.iter().all(|n| ok.contains(n)) {
+                edges = thin;
+            }
+        }
+        let ok = grounded(&edges);
+        // Keep only what carries a tip: walk from tips downwards.
+        let mut down: BTreeMap<[i32; 3], Vec<[i32; 3]>> = BTreeMap::new();
+        for &(a, b) in &edges {
+            let (lo, hi) = if a[2] < b[2] { (a, b) } else { (b, a) };
+            down.entry(hi).or_default().push(lo);
+        }
+        let mut used: BTreeSet<[i32; 3]> = BTreeSet::new();
+        let mut stack: Vec<[i32; 3]> = needed.iter().filter(|n| ok.contains(*n)).copied().collect();
+        while let Some(n) = stack.pop() {
+            if used.insert(n) {
+                stack.extend(
+                    down.get(&n)
+                        .into_iter()
+                        .flatten()
+                        .filter(|l| ok.contains(*l)),
+                );
+            }
+        }
+        for &(a, b) in &edges {
+            if used.contains(&a) && used.contains(&b) {
+                self.push(pos(a), pos(b), r);
+            }
+        }
+        for n in &used {
+            self.joints.push((pos(*n), r));
+            if n[2] == 0 {
+                self.foot(pos(*n));
+            }
+        }
+        for (id, h, n) in tips {
+            if used.contains(&n) {
+                self.push(h, pos(n), r);
+            } else {
+                rest.push((id, h));
+            }
+        }
+        rest
+    }
+}
+
+fn find(set: &mut [usize], mut i: usize) -> usize {
+    while set[i] != i {
+        set[i] = set[set[i]];
+        i = set[i];
+    }
+    i
+}
+
+/// Lattice nodes with a path down to the plate (level 0).
+fn grounded(edges: &BTreeSet<([i32; 3], [i32; 3])>) -> BTreeSet<[i32; 3]> {
+    let mut adj: BTreeMap<[i32; 3], Vec<[i32; 3]>> = BTreeMap::new();
+    for &(a, b) in edges {
+        adj.entry(a).or_default().push(b);
+        adj.entry(b).or_default().push(a);
+    }
+    let mut seen = BTreeSet::new();
+    let mut stack: Vec<[i32; 3]> = adj.keys().filter(|n| n[2] == 0).copied().collect();
+    while let Some(n) = stack.pop() {
+        if seen.insert(n) {
+            stack.extend(adj[&n].iter().copied());
+        }
+    }
+    seen
+}
+
+/// Builds the support geometry for `anchors` against the part.
+pub(super) fn build(bvh: &Bvh, anchors: &[Anchor], p: &SupportParams) -> Supports {
+    let mut router = Router {
+        bvh,
+        p,
+        struts: Vec::new(),
+        joints: Vec::new(),
+        feet: Vec::new(),
+    };
+    let mut mesh = Mesh::default();
+    let mut unrouted = Vec::new();
+    let mut heads = Vec::new();
+    let sides = p.strut_sides;
+
+    let mut order: Vec<&Anchor> = anchors.iter().collect();
+    order.sort_by_key(|a| a.id);
+    for a in order {
+        let Some((start, end)) = router.head(a) else {
+            unrouted.push(Unrouted {
+                id: a.id,
+                pos: a.pos,
+            });
+            continue;
+        };
+        let tip_r = a.tip_diameter.unwrap_or(p.tip_diameter_mm) / 2.0;
+        frustum(
+            &mut mesh,
+            start,
+            end,
+            tip_r,
+            (p.tip_base_diameter_mm / 2.0).max(tip_r),
+            sides,
+        );
+        if p.ball_diameter_mm > 0.0 {
+            router.joints.push((a.pos, p.ball_diameter_mm / 2.0));
+        }
+        router.joints.push((end, router.radius()));
+        heads.push((a.id, end));
+    }
+
+    let h = p.diamond_width_mm * p.diamond_angle_deg.to_radians().tan();
+    let lowest = heads.iter().map(|x| x.1.z).fold(f32::INFINITY, f32::min);
+    let lattice = match p.mode {
+        Mode::Lattice => true,
+        // ponytail: one region for the whole part; per-region choice needs anchor clustering.
+        Mode::Auto => heads.len() >= 12 && lowest - p.base_height_mm >= h,
+        _ => false,
+    };
+    let total = heads.len();
+    let rest = if lattice {
+        router.lattice(&heads)
+    } else {
+        heads
+    };
+    let lattice = lattice && rest.len() < total;
+    let merge = matches!(p.mode, Mode::Auto | Mode::Tree | Mode::Lattice);
+    let failed = router.trees(&rest, merge);
+    for id in failed {
+        let pos = anchors
+            .iter()
+            .find(|a| a.id == id)
+            .map_or(Vec3::ZERO, |a| a.pos);
+        unrouted.push(Unrouted { id, pos });
+    }
+    if p.mode != Mode::Grid {
+        router.brace();
+    }
+
+    let unit = uv_sphere(1.0, sides.max(8) as usize, 6);
+    for &(c, r) in &router.joints {
+        let ball = Mesh::new(
+            unit.vertices.iter().map(|v| *v * r + c).collect(),
+            unit.triangles.clone(),
+        );
+        append(&mut mesh, &ball);
+    }
+    for s in &router.struts {
+        let end_r = if s.lands {
+            p.tip_diameter_mm / 2.0
+        } else {
+            s.radius
+        };
+        frustum(&mut mesh, s.a, s.b, s.radius, end_r, sides);
+    }
+    for f in &router.feet {
+        frustum(
+            &mut mesh,
+            f.extend(p.base_height_mm * 0.5),
+            f.extend(p.base_height_mm + p.foot_height_mm),
+            p.foot_radius_mm,
+            router.radius(),
+            sides,
+        );
+    }
+    base_plate(
+        &mut mesh,
+        &router.feet,
+        p.base_offset_mm,
+        p.base_height_mm,
+        p.base_slot_angle_deg,
+    );
+    unrouted.sort_by_key(|u| u.id);
+    Supports {
+        mesh,
+        struts: router.struts,
+        lattice,
+        unrouted,
+    }
+}
