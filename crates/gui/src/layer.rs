@@ -19,16 +19,34 @@ pub fn render(sliced: &Sliced, index: usize, view: View, [w, h]: [usize; 2]) -> 
     let mut acc = vec![0f32; w * h];
     // Image coordinates of the start of screen column / row `i`.
     let edge = |i: f32, pitch: f32, half: f32, flip: bool, center: f32, size: usize| {
-        let mm = if flip { half - i * pitch } else { i * pitch - half };
+        let mm = if flip {
+            half - i * pitch
+        } else {
+            i * pitch - half
+        };
         (mm - center) / view.scale + size as f32 * 0.5
     };
     let (half_x, half_y) = grid.half_extents();
     let col = |i: usize| {
-        edge(i as f32, grid.pitch_x, half_x, grid.mirror_x, view.center[0], w)
+        edge(
+            i as f32,
+            grid.pitch_x,
+            half_x,
+            grid.mirror_x,
+            view.center[0],
+            w,
+        )
     };
     // Row 0 is +Y unless mirrored; image rows grow downwards.
     let row = |i: usize| {
-        let up = edge(i as f32, grid.pitch_y, half_y, !grid.mirror_y, view.center[1], h);
+        let up = edge(
+            i as f32,
+            grid.pitch_y,
+            half_y,
+            !grid.mirror_y,
+            view.center[1],
+            h,
+        );
         h as f32 - up
     };
     let overlaps = |a: f32, b: f32, n: usize| {
@@ -104,10 +122,14 @@ mod tests {
         };
         let image = render(&sliced, 3, view, [100, 100]);
         // World (20, -15) is right of and below the centre.
-        assert!(image.pixels[65 * 100 + 70].r() > 240);
-        assert_eq!(image.pixels[35 * 100 + 70].r(), 26);
-        assert_eq!(image.pixels[65 * 100 + 30].r(), 26);
-        let lit: f32 = image.pixels.iter().map(|p| p.r().saturating_sub(26) as f32).sum();
+        assert!(image.pixels()[65 * 100 + 70].r() > 240);
+        assert_eq!(image.pixels()[35 * 100 + 70].r(), 26);
+        assert_eq!(image.pixels()[65 * 100 + 30].r(), 26);
+        let lit: f32 = image
+            .pixels()
+            .iter()
+            .map(|p| p.r().saturating_sub(26) as f32)
+            .sum();
         assert!((lit / 229.0 - 100.0).abs() < 3.0, "{}", lit / 229.0);
     }
 }

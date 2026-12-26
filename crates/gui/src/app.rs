@@ -84,6 +84,8 @@ pub struct Info {
     pub id: u32,
     pub bounds: Aabb,
     pub volume_ml: f32,
+    /// Area of faces hanging lower than 45 degrees, away from the plate, mm².
+    pub overhang: f32,
 }
 
 pub struct App {
@@ -141,9 +143,7 @@ impl App {
         let printers = profile::printers();
         let resins = profile::resins();
         let find = |id| printers.iter().find(|p: &&Printer| p.id == id);
-        let printer = find("elegoo-mars-5-ultra")
-            .unwrap_or(&printers[0])
-            .clone();
+        let printer = find("elegoo-mars-5-ultra").unwrap_or(&printers[0]).clone();
         let resin = resins
             .iter()
             .find(|r| r.name.starts_with("Standard"))
@@ -225,7 +225,10 @@ impl App {
     }
 
     /// A quick edit on the UI thread.
-    pub fn edit<T>(&mut self, f: impl FnOnce(&mut Project) -> sslicer_core::Result<T>) -> Option<T> {
+    pub fn edit<T>(
+        &mut self,
+        f: impl FnOnce(&mut Project) -> sslicer_core::Result<T>,
+    ) -> Option<T> {
         let mut project = self.project.clone();
         match f(&mut project) {
             Ok(v) => {
@@ -249,6 +252,7 @@ impl App {
                 id: i.id,
                 bounds: i.bounds(),
                 volume_ml: (sslicer_core::prep::volume(&i.mesh) / 1000.0) as f32,
+                overhang: overhang(&i.mesh),
             })
             .collect();
         self.plate = self.plate.min(self.project.plates() - 1);
@@ -306,13 +310,11 @@ impl App {
         };
         let part = item.id;
         let set = supports.set.clone();
-        let d = self
-            .draft
-            .get_or_insert_with(|| Draft {
-                part,
-                set,
-                history: History::new(),
-            });
+        let d = self.draft.get_or_insert_with(|| Draft {
+            part,
+            set,
+            history: History::new(),
+        });
         d.history.record(&d.set);
         f(&mut d.set);
     }
@@ -340,8 +342,8 @@ impl App {
         }
         let progress = Arc::new(AtomicU32::new(f32::NAN.to_bits()));
         let shared = progress.clone();
-        let ctx = JobCtx::new()
-            .with_progress(move |f| shared.store(f.to_bits(), Ordering::Relaxed));
+        let ctx =
+            JobCtx::new().with_progress(move |f| shared.store(f.to_bits(), Ordering::Relaxed));
         let (tx, result) = mpsc::channel();
         let (job, ui) = (ctx.clone(), ui.clone());
         std::thread::spawn(move || {
@@ -439,13 +441,17 @@ impl App {
     }
 
     pub fn open_dialog(&mut self, ui: &Context) {
-        // The dialog blocks its own thread, not the window.
+        // The dialog blocks its own thread, not the window. macOS only allows the
+        // async kind off the main thread.
         self.spawn(ui, "Choosing files", |_| {
-            let files = rfd::FileDialog::new()
+            let dialog = rfd::AsyncFileDialog::new()
                 .add_filter("3D models", &["stl", "obj", "3mf", "STL", "OBJ", "3MF"])
-                .pick_files()
-                .unwrap_or_default();
-            Ok(Box::new(move |app: &mut App| app.queue.extend(files)))
+                .pick_files();
+            let files = pollster::block_on(dialog).unwrap_or_default();
+            Ok(Box::new(move |app: &mut App| {
+                app.queue
+                    .extend(files.iter().map(|f| f.path().to_path_buf()));
+            }))
         });
     }
 
@@ -527,7 +533,9 @@ impl App {
         };
         let stem = std::path::Path::new(&item.name)
             .file_stem()
-            .map_or("print".into(), |s| s.to_string_lossy().replace(['/', '\\'], "-"));
+            .map_or("print".into(), |s| {
+                s.to_string_lossy().replace(['/', '\\'], "-")
+            });
         let plate = if self.project.plates() > 1 {
             format!("-plate{}", self.plate + 1)
         } else {
@@ -551,14 +559,14 @@ impl App {
     pub fn save_dialog(&mut self, ui: &Context) {
         let path = PathBuf::from(&self.export_path);
         self.spawn(ui, "Choosing a file name", move |_| {
-            let mut dialog = rfd::FileDialog::new();
+            let mut dialog = rfd::AsyncFileDialog::new();
             if let Some(name) = path.file_name() {
                 dialog = dialog.set_file_name(name.to_string_lossy());
             }
             if let Some(dir) = path.parent().filter(|d| d.is_dir()) {
                 dialog = dialog.set_directory(dir);
             }
-            let picked = dialog.save_file();
+            let picked = pollster::block_on(dialog.save_file()).map(|f| f.path().to_path_buf());
             Ok(Box::new(move |app: &mut App| {
                 if let Some(p) = picked {
                     app.export_path = p.display().to_string();
@@ -759,11 +767,30 @@ impl Step {
     }
 }
 
+fn overhang(mesh: &Mesh) -> f32 {
+    mesh.triangles
+        .iter()
+        .map(|t| t.map(|i| mesh.vertices[i as usize]))
+        .filter(|t| t.iter().all(|v| v.z > 0.05))
+        .map(|[a, b, c]| (b - a).cross(c - a))
+        .filter(|n| n.normalize_or_zero().z < -0.7072)
+        .map(|n| n.length() * 0.5)
+        .sum()
+}
+
 /// Core errors start in lower case; make them read as a sentence.
 fn sentence(e: &str) -> String {
     let mut chars = e.chars();
-    let first: String = chars.next().into_iter().flat_map(char::to_uppercase).collect();
-    let dot = if e.ends_with(['.', '!', '?']) { "" } else { "." };
+    let first: String = chars
+        .next()
+        .into_iter()
+        .flat_map(char::to_uppercase)
+        .collect();
+    let dot = if e.ends_with(['.', '!', '?']) {
+        ""
+    } else {
+        "."
+    };
     format!("{first}{}{dot}", chars.as_str())
 }
 
@@ -785,4 +812,137 @@ fn style(ctx: &Context) {
         v.weak_text_color = Some(Color32::from_gray(165));
         v.slider_trailing_fill = true;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+    use std::time::Instant;
+
+    /// Lets background work finish, drawing frames as the real window would.
+    fn wait(h: &mut Harness<'_, App>) {
+        let start = Instant::now();
+        h.step();
+        while h.state().job.is_some() || !h.state().queue.is_empty() {
+            assert!(start.elapsed().as_secs() < 120, "job did not finish");
+            std::thread::sleep(Duration::from_millis(20));
+            h.step();
+        }
+        h.run_steps(2);
+    }
+
+    fn click(h: &mut Harness<'_, App>, label: &str) {
+        h.get_by_label(label).click();
+        wait(h);
+    }
+
+    #[test]
+    fn guided_flow_by_clicking() {
+        let dir = std::env::temp_dir().join(format!("sslicer-gui-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("ball.stl");
+        sslicer_core::export_stl(&sslicer_core::uv_sphere(8.0, 48, 24), &model).unwrap();
+
+        let mut h = Harness::builder()
+            .with_size([1280.0, 800.0])
+            .build_ui_state(|ui, app: &mut App| app.show(ui), {
+                let mut app = App::new(&Context::default());
+                app.options.device = Device::Cpu;
+                app.printer.px = [1704, 864]; // Coarser, so the test is fast.
+                app.resin.layer_height = 0.1;
+                app
+            });
+        wait(&mut h);
+        // Later steps are closed until there is something to work on.
+        h.get_by_label("4  Slice").click();
+        h.run_steps(2);
+        assert!(h.state().step == Step::Import);
+
+        h.state_mut().import_path = "/no/such/file.stl".into();
+        h.run_steps(2);
+        click(&mut h, "Open");
+        assert!(matches!(h.state().notice, Some(Notice::Error(_))));
+
+        h.state_mut().import_path = model.display().to_string();
+        h.run_steps(2);
+        click(&mut h, "Open");
+        assert!(h.state().step == Step::Prepare);
+        assert_eq!(h.state().project.items.len(), 1);
+
+        click(&mut h, "Hollow and drain holes");
+        h.run_steps(20); // The section opens with an animation.
+        let solid = h.state().info[0].volume_ml;
+        click(&mut h, "Hollow part");
+        assert!(h.state().info[0].volume_ml < solid * 0.8);
+        click(&mut h, "Undo");
+        assert_eq!(h.state().info[0].volume_ml, solid);
+        click(&mut h, "Redo");
+        assert!(h.state().info[0].volume_ml < solid * 0.8);
+
+        click(&mut h, "Next: Support");
+        click(&mut h, "Generate supports");
+        let contacts = h.state().anchor_set().unwrap().anchors.len();
+        assert!(contacts > 5);
+
+        // Delete one contact, then leave the step: the edit is applied.
+        let id = h.state().anchor_set().unwrap().anchors[0].id;
+        h.state_mut().anchors = [id].into();
+        h.run_steps(2);
+        click(&mut h, "Delete");
+        assert!(h.state().draft.is_some());
+        click(&mut h, "Next: Slice");
+        assert!(h.state().draft.is_none());
+        let built = h.state().item().unwrap().supports.clone().unwrap();
+        assert_eq!(built.set.anchors.len(), contacts - 1);
+
+        click(&mut h, "Slice this plate");
+        assert!(h.state().sliced.is_some());
+        click(&mut h, "Next: Export");
+        let out = dir.join("ball.goo");
+        h.state_mut().export_path = out.display().to_string();
+        h.run_steps(2);
+        click(&mut h, "Save print file");
+        assert!(out.is_file());
+        click(&mut h, "Save print file");
+        assert!(matches!(h.state().notice, Some(Notice::Error(_))));
+        click(&mut h, "Replace the existing file");
+        click(&mut h, "Save print file");
+        assert!(matches!(h.state().notice, Some(Notice::Info(_))));
+
+        // Changing the model makes the slice invalid.
+        click(&mut h, "Undo");
+        assert!(h.state().sliced.is_none());
+        assert!(h.state().step == Step::Slice);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cancelling_drops_the_result() {
+        let mut h = Harness::builder()
+            .with_size([1280.0, 800.0])
+            .build_ui_state(
+                |ui, app: &mut App| app.show(ui),
+                App::new(&Context::default()),
+            );
+        let ctx = h.ctx.clone();
+        h.state_mut().spawn_edit(
+            &ctx,
+            "Testing",
+            |p| {
+                std::thread::sleep(Duration::from_millis(200));
+                p.add("cube", sslicer_core::cube(5.0), 0);
+                Ok(())
+            },
+            |_, ()| {},
+        );
+        h.step();
+        h.get_by_label("Cancel").click();
+        h.run_steps(2);
+        assert!(h.state().job.is_none());
+        std::thread::sleep(Duration::from_millis(300));
+        h.run_steps(2);
+        assert!(h.state().project.items.is_empty());
+    }
 }

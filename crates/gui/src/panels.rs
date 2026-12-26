@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, Align, Button, Color32, ComboBox, Context, DragValue, Grid, Key, Layout, RichText,
-    Sense, Slider, Stroke, TextEdit, Ui,
+    self, Align, Button, Color32, ComboBox, Context, DragValue, Grid, Key, Layout, RichText, Sense,
+    Slider, Stroke, TextEdit, Ui,
 };
 use glam::{EulerRot, Quat, Vec3};
 use sslicer_core::prep::split::{PegOptions, SplitOptions};
@@ -82,8 +82,8 @@ impl App {
             ui.horizontal(|ui| {
                 for (n, (step, name)) in STEPS.into_iter().enumerate() {
                     let text = RichText::new(format!("{}  {name}", n + 1)).size(15.0);
-                    let button =
-                        Button::selectable(self.step == step, text).min_size(egui::vec2(98.0, 32.0));
+                    let button = Button::selectable(self.step == step, text)
+                        .min_size(egui::vec2(98.0, 32.0));
                     let why = if step == Step::Export {
                         "Slice the plate first"
                     } else {
@@ -215,9 +215,9 @@ impl App {
         let mut printer = None;
         let mut resin = None;
         Grid::new("profiles").num_columns(2).show(ui, |ui| {
-            ui.label("Printer");
+            let l = ui.label("Printer");
             ComboBox::from_id_salt("printer")
-                .width(248.0)
+                .width(260.0)
                 .selected_text(&self.printer.name)
                 .show_ui(ui, |ui| {
                     for p in &self.printers {
@@ -230,11 +230,13 @@ impl App {
                             printer = Some(p.clone());
                         }
                     }
-                });
+                })
+                .response
+                .labelled_by(l.id);
             ui.end_row();
-            ui.label("Resin");
+            let l = ui.label("Resin");
             ComboBox::from_id_salt("resin")
-                .width(248.0)
+                .width(260.0)
                 .selected_text(&self.resin.name)
                 .show_ui(ui, |ui| {
                     for r in &self.resins {
@@ -245,7 +247,9 @@ impl App {
                             resin = Some(r.clone());
                         }
                     }
-                });
+                })
+                .response
+                .labelled_by(l.id);
             ui.end_row();
         });
         if let Some(p) = printer {
@@ -303,8 +307,7 @@ impl App {
             let field = TextEdit::singleline(&mut self.import_path)
                 .hint_text("or type a file path")
                 .desired_width(ui.available_width() - 66.0);
-            let entered =
-                ui.add(field).lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let entered = ui.add(field).lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             let ready = !self.import_path.trim().is_empty();
             if (ui.add_enabled(ready, Button::new("Open")).clicked() || entered) && ready {
                 let path = PathBuf::from(self.import_path.trim());
@@ -407,7 +410,14 @@ impl App {
         ui.collapsing("Hollow and drain holes", |ui| {
             Grid::new("hollow").num_columns(2).show(ui, |ui| {
                 number(ui, "Wall", &mut self.hollow.wall, 0.4, 20.0, " mm");
-                number(ui, "Hole width", &mut self.hollow.drain_diameter, 1.0, 20.0, " mm");
+                number(
+                    ui,
+                    "Hole width",
+                    &mut self.hollow.drain_diameter,
+                    1.0,
+                    20.0,
+                    " mm",
+                );
                 let l = ui.label("Holes per cavity");
                 ui.add(DragValue::new(&mut self.hollow.drain_holes).range(0..=6))
                     .labelled_by(l.id);
@@ -431,8 +441,7 @@ impl App {
                     );
                 }
                 let placing = self.tool == Tool::Drain;
-                let button =
-                    Button::selectable(placing, "Place a hole").frame_when_inactive(true);
+                let button = Button::selectable(placing, "Place a hole").frame_when_inactive(true);
                 if ui.add(button).clicked() {
                     self.tool = if placing { Tool::Move } else { Tool::Drain };
                 }
@@ -455,9 +464,7 @@ impl App {
         let mut done = false;
         ui.horizontal(|ui| {
             for (v, name) in to.iter_mut().zip(["X ", "Y "]) {
-                let set = settled(ui, *v, |d| {
-                    d.prefix(name).suffix(" mm").max_decimals(2)
-                });
+                let set = settled(ui, *v, |d| d.prefix(name).suffix(" mm").max_decimals(2));
                 if let Some(new) = set.inner {
                     (*v, done) = (new, true);
                 }
@@ -474,8 +481,14 @@ impl App {
     fn rotate_fields(&mut self, ui: &mut Ui, ctx: &Context, id: u32) {
         let mut turn = None;
         ui.horizontal(|ui| {
+            ui.label("Turn by");
             for (v, name) in self.rotate_by.iter_mut().zip(["X ", "Y ", "Z "]) {
-                ui.add(DragValue::new(v).prefix(name).suffix("°").range(-360.0..=360.0));
+                ui.add(
+                    DragValue::new(v)
+                        .prefix(name)
+                        .suffix("°")
+                        .range(-360.0..=360.0),
+                );
             }
             if ui.button("Apply").clicked() {
                 turn = Some(std::mem::take(&mut self.rotate_by));
@@ -774,7 +787,7 @@ impl App {
     fn support_params(&mut self, ui: &mut Ui) {
         let p = &mut self.params;
         Grid::new("support").num_columns(2).show(ui, |ui| {
-            ui.label("Structure");
+            let l = ui.label("Structure");
             ComboBox::from_id_salt("mode")
                 .selected_text(match p.mode {
                     Mode::Auto => "Automatic",
@@ -788,9 +801,11 @@ impl App {
                     ui.selectable_value(&mut p.mode, Mode::Lattice, "Lattice");
                     ui.selectable_value(&mut p.mode, Mode::Tree, "Tree");
                     ui.selectable_value(&mut p.mode, Mode::Bar, "Bars");
-                });
+                })
+                .response
+                .labelled_by(l.id);
             ui.end_row();
-            ui.label("Bar bracing");
+            let l = ui.label("Bar bracing");
             ComboBox::from_id_salt("cross")
                 .selected_text(match p.cross {
                     Cross::Mst => "Shortest links",
@@ -803,22 +818,80 @@ impl App {
                     ui.selectable_value(&mut p.cross, Cross::Min2, "Two nearest");
                     ui.selectable_value(&mut p.cross, Cross::Border, "Outer ring");
                     ui.selectable_value(&mut p.cross, Cross::Off, "None");
-                });
+                })
+                .response
+                .labelled_by(l.id);
             ui.end_row();
             number(ui, "Lift", &mut p.z_lift_mm, 0.0, 50.0, " mm");
-            number(ui, "Overhang angle", &mut p.critical_angle_deg, 5.0, 85.0, "°");
-            number(ui, "Contact spacing", &mut p.anchor_distance_mm, 0.5, 10.0, " mm");
-            number(ui, "Edge spacing", &mut p.border_anchor_distance_mm, 0.5, 10.0, " mm");
-            number(ui, "Lowest spacing", &mut p.lowest_anchor_distance_mm, 0.3, 10.0, " mm");
-            number(ui, "Lowest zone", &mut p.reinforce_height_mm, 0.0, 20.0, " mm");
+            number(
+                ui,
+                "Overhang angle",
+                &mut p.critical_angle_deg,
+                5.0,
+                85.0,
+                "°",
+            );
+            number(
+                ui,
+                "Contact spacing",
+                &mut p.anchor_distance_mm,
+                0.5,
+                10.0,
+                " mm",
+            );
+            number(
+                ui,
+                "Edge spacing",
+                &mut p.border_anchor_distance_mm,
+                0.5,
+                10.0,
+                " mm",
+            );
+            number(
+                ui,
+                "Lowest spacing",
+                &mut p.lowest_anchor_distance_mm,
+                0.3,
+                10.0,
+                " mm",
+            );
+            number(
+                ui,
+                "Lowest zone",
+                &mut p.reinforce_height_mm,
+                0.0,
+                20.0,
+                " mm",
+            );
             number(ui, "Contact width", &mut p.tip_diameter_mm, 0.1, 2.0, " mm");
             number(ui, "Contact depth", &mut p.tip_depth_mm, 0.0, 1.0, " mm");
             number(ui, "Tip length", &mut p.tip_length_mm, 0.5, 10.0, " mm");
-            number(ui, "Tip base width", &mut p.tip_base_diameter_mm, 0.2, 5.0, " mm");
+            number(
+                ui,
+                "Tip base width",
+                &mut p.tip_base_diameter_mm,
+                0.2,
+                5.0,
+                " mm",
+            );
             number(ui, "Contact ball", &mut p.ball_diameter_mm, 0.0, 3.0, " mm");
             number(ui, "Bar width", &mut p.strut_diameter_mm, 0.3, 6.0, " mm");
-            number(ui, "Lattice cell", &mut p.diamond_width_mm, 4.0, 40.0, " mm");
-            number(ui, "Lattice angle", &mut p.diamond_angle_deg, 30.0, 80.0, "°");
+            number(
+                ui,
+                "Lattice cell",
+                &mut p.diamond_width_mm,
+                4.0,
+                40.0,
+                " mm",
+            );
+            number(
+                ui,
+                "Lattice angle",
+                &mut p.diamond_angle_deg,
+                30.0,
+                80.0,
+                "°",
+            );
             number(ui, "Foot radius", &mut p.foot_radius_mm, 0.2, 10.0, " mm");
             number(ui, "Raft height", &mut p.base_height_mm, 0.2, 5.0, " mm");
             number(ui, "Raft margin", &mut p.base_offset_mm, 0.0, 20.0, " mm");
@@ -841,7 +914,7 @@ impl App {
         heading(ui, "Slice");
         let mut stale = false;
         Grid::new("slice").num_columns(2).show(ui, |ui| {
-            ui.label("Slice on");
+            let l = ui.label("Slice on");
             ComboBox::from_id_salt("device")
                 .selected_text(match self.options.device {
                     Device::Auto => "Automatic",
@@ -856,14 +929,20 @@ impl App {
                     ] {
                         ui.selectable_value(&mut self.options.device, d, name);
                     }
-                });
+                })
+                .response
+                .labelled_by(l.id);
             ui.end_row();
         });
         ui.collapsing("Advanced", |ui| {
             ui.horizontal(|ui| {
                 ui.label("Edge smoothing");
                 for n in [1, 2, 4, 8] {
-                    let name = if n == 1 { "off".into() } else { format!("{n}x") };
+                    let name = if n == 1 {
+                        "off".into()
+                    } else {
+                        format!("{n}x")
+                    };
                     stale |= ui
                         .selectable_value(&mut self.options.antialias, n, name)
                         .changed();
@@ -874,7 +953,14 @@ impl App {
         if stale {
             self.clear_slices();
         }
-        if primary(ui, true, "Slice this plate").clicked() {
+        let again = self.sliced.is_some();
+        let clicked = if again {
+            ui.vertical_centered_justified(|ui| ui.button("Slice again").clicked())
+                .inner
+        } else {
+            primary(ui, true, "Slice this plate").clicked()
+        };
+        if clicked {
             self.slice(ctx);
         }
         self.slice_result(ui);
@@ -890,7 +976,14 @@ impl App {
         Grid::new("resin-fields").num_columns(2).show(ui, |ui| {
             changed |= number(ui, "Layer height", &mut r.layer_height, 0.01, 0.2, " mm");
             changed |= number(ui, "Exposure", &mut r.exposure, 0.1, 60.0, " s");
-            changed |= number(ui, "Bottom exposure", &mut r.bottom_exposure, 0.1, 200.0, " s");
+            changed |= number(
+                ui,
+                "Bottom exposure",
+                &mut r.bottom_exposure,
+                0.1,
+                200.0,
+                " s",
+            );
             for (name, v) in [
                 ("Bottom layers", &mut r.bottom_layers),
                 ("Transition layers", &mut r.transition_layers),
@@ -981,9 +1074,10 @@ impl App {
         }
         let path = PathBuf::from(self.export_path.trim());
         let stl = path.with_extension("stl");
-        if path.is_file() || stl.is_file() {
-            ui.checkbox(&mut self.overwrite, "Replace the existing file");
-        }
+        // Always there, so the Save button below never moves under the pointer.
+        let exists = path.is_file() || stl.is_file();
+        let replace = egui::Checkbox::new(&mut self.overwrite, "Replace the existing file");
+        ui.add_enabled(exists, replace);
         if primary(ui, !self.export_path.trim().is_empty(), "Save print file").clicked() {
             self.export(ctx, false);
         }
@@ -1026,6 +1120,13 @@ impl App {
                 list.push((
                     format!("{name} is too detailed to show, but it can be sliced."),
                     None,
+                ));
+            }
+            // A few mm² of overhang (engraving, small chamfers) print fine.
+            if self.step >= Step::Slice && item.supports.is_none() && info.overhang > 5.0 {
+                list.push((
+                    format!("{name} has overhangs but no supports."),
+                    Some(Go::Part(item.id)),
                 ));
             }
             let Some(s) = item.supports.as_ref().filter(|_| self.draft.is_none()) else {
@@ -1170,10 +1271,7 @@ impl App {
                 shown = (shown + 1).min(last + 1);
             }
             self.layer = shown - 1;
-            ui.weak(format!(
-                "{:.2} mm",
-                shown as f32 * s.resin.layer_height
-            ));
+            ui.weak(format!("{:.2} mm", shown as f32 * s.resin.layer_height));
         });
         ui.horizontal(|ui| {
             if s.islands.is_empty() {
@@ -1194,7 +1292,10 @@ impl App {
                 {
                     to = before;
                 }
-                if ui.add_enabled(after.is_some(), Button::new("Next")).clicked() {
+                if ui
+                    .add_enabled(after.is_some(), Button::new("Next"))
+                    .clicked()
+                {
                     to = after;
                 }
                 if let Some((_, i)) = to {
@@ -1206,14 +1307,12 @@ impl App {
             }
         });
 
-        let (rect, response) =
-            ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         if rect.width() < 8.0 || rect.height() < 8.0 {
             return;
         }
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::Image, true, "Layer preview")
-        });
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, "Layer preview"));
         let ppp = ui.ctx().pixels_per_point();
         let size = [
             ((rect.width() * ppp) as usize).clamp(8, 4096),
@@ -1263,7 +1362,11 @@ impl App {
             rect.center()
                 + egui::vec2(p.x - view.center[0], view.center[1] - p.y) / (view.scale * ppp)
         };
-        for (_, i) in s.islands.iter().filter(|(_, i)| i.layer as usize == self.layer) {
+        for (_, i) in s
+            .islands
+            .iter()
+            .filter(|(_, i)| i.layer as usize == self.layer)
+        {
             let r = (i.area_mm2.sqrt() / (view.scale * ppp)).max(10.0);
             painter.circle_stroke(to_screen(i.pos), r, Stroke::new(2.0, BAD));
         }
@@ -1287,26 +1390,29 @@ impl App {
         let modal = egui::Modal::new(egui::Id::unique("help")).show(ctx, |ui| {
             ui.set_width(440.0);
             ui.heading("Keyboard and mouse");
-            Grid::new("keys").num_columns(2).striped(true).show(ui, |ui| {
-                for (key, what) in [
-                    ("Ctrl+O", "Open models"),
-                    ("Ctrl+1 to Ctrl+5", "Go to a step"),
-                    ("Ctrl+Z, Ctrl+Shift+Z", "Undo, redo"),
-                    ("Ctrl+D, Delete", "Duplicate, remove the part"),
-                    ("M, R, S", "Move, rotate, scale (Prepare)"),
-                    ("Shift while rotating", "15° steps"),
-                    ("Delete", "Remove selected contacts (Support)"),
-                    ("Up, Down, Page Up, Page Down", "Change layer (Slice)"),
-                    ("F, Home", "Focus the part, reset the view"),
-                    ("Tab, Space", "Walk through the controls, press one"),
-                    ("Esc", "Cancel the running task"),
-                    ("Right drag, middle drag, wheel", "Turn, pan, zoom"),
-                ] {
-                    ui.label(RichText::new(key).strong());
-                    ui.label(what);
-                    ui.end_row();
-                }
-            });
+            Grid::new("keys")
+                .num_columns(2)
+                .striped(true)
+                .show(ui, |ui| {
+                    for (key, what) in [
+                        ("Ctrl+O", "Open models"),
+                        ("Ctrl+1 to Ctrl+5", "Go to a step"),
+                        ("Ctrl+Z, Ctrl+Shift+Z", "Undo, redo"),
+                        ("Ctrl+D, Delete", "Duplicate, remove the part"),
+                        ("M, R, S", "Move, rotate, scale (Prepare)"),
+                        ("Shift while rotating", "15° steps"),
+                        ("Delete", "Remove selected contacts (Support)"),
+                        ("Up, Down, Page Up, Page Down", "Change layer (Slice)"),
+                        ("F, Home", "Focus the part, reset the view"),
+                        ("Tab, Space", "Walk through the controls, press one"),
+                        ("Esc", "Cancel the running task"),
+                        ("Right drag, middle drag, wheel", "Turn, pan, zoom"),
+                    ] {
+                        ui.label(RichText::new(key).strong());
+                        ui.label(what);
+                        ui.end_row();
+                    }
+                });
             ui.button("Close").clicked()
         });
         if modal.inner || modal.should_close() {

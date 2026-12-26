@@ -588,9 +588,7 @@ impl Server {
     ) -> ToolResult {
         self.edit(&rc, move |p| {
             let printer = find_printer(&a.printer)?;
-            let plates = p
-                .arrange(&printer, a.gap_mm.unwrap_or(5.0))
-                .map_err(text)?;
+            let plates = p.arrange(&printer, a.gap_mm.unwrap_or(5.0)).map_err(text)?;
             Ok(json!({ "plates": plates }))
         })
         .await
@@ -817,9 +815,9 @@ impl Server {
                 known(set.move_anchor(m.anchor, on_surface(m.to)?), m.anchor)?;
             }
             for t in a.tips {
-                if t.diameter_mm.is_some_and(|d| {
-                    !(d >= 0.05 && d < set.params.tip_base_diameter_mm)
-                }) {
+                if t.diameter_mm
+                    .is_some_and(|d| !(d >= 0.05 && d < set.params.tip_base_diameter_mm))
+                {
                     return Err(format!(
                         "tip diameter must be 0.05 to {} mm",
                         set.params.tip_base_diameter_mm

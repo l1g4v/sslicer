@@ -20,6 +20,7 @@ Nothing here has been tried on a physical printer.
 | Toolchain | Rust 1.98.0, edition 2024, pinned in `rust-toolchain.toml`. The host default (1.85) is too old for `eframe` 0.38 (needs 1.95) | [tested] |
 | Export order | 1. `.goo` V3.0, 2. `.ctb` v4 and v5-encrypted, 3. `.sl1`/`.sl1s`. Anycubic later | [choice] |
 | Supports | Two generators: V-support lattice (default) and bar/tree | [choice] |
+| GUI language | English | Leon |
 | Units | mm, seconds, mm/min, degrees in the UI. Z up, plate at Z=0, origin at plate centre | [choice] |
 
 Leon also said: no further questions. Workers should use these defaults instead of asking again about the same topics.
@@ -450,7 +451,7 @@ pub fn slice(scene: &Scene, printer: &Printer, resin: &Resin, opts: &SliceOption
 - Errors use one `thiserror` enum. Library code does not panic on bad input files.
 - Import limits: 2 GB per file, 50 million triangles, 4 GB uncompressed for 3MF.
 
-**MCP:** stdio by default. Tools: `import_model`, `inspect_scene`, `transform`, `orient`, `arrange`, `hollow`, `add_drain_hole`, `split_plan`, `split_apply`, `generate_supports`, `edit_supports`, `slice`, `check_islands`, `list_profiles`, `export`. File access only inside directories given by `--allow-dir`, checked after resolving symlinks and `..`. No overwrite without `overwrite: true`. Logs go to stderr, since stdout carries the protocol.
+**MCP:** stdio by default. Tools: `import_model`, `inspect_scene`, `transform`, `orient`, `arrange`, `hollow`, `add_drain_hole`, `split_plan`, `split_apply`, `generate_supports`, `edit_supports`, `slice`, `check_islands`, `list_profiles`, `export`. File access only inside directories given by `--allow-dir`, or, without it, one private default projects folder in the user data directory (created on first use, mode 0700 on Unix; `--allow-dir` replaces it). Paths are checked after resolving symlinks and `..`; the folders in use are logged at startup (Leon, Telegram, 2026-12-26). No overwrite without `overwrite: true`. Logs go to stderr, since stdout carries the protocol.
 
 **GUI flow:** Import, Prepare, Support, Slice, Export, as five steps in one window. Basic view shows the printer, resin and light/medium/heavy; the rest sits under Advanced. Show plain-language warnings for out of bounds, islands, suction cups and at-risk layers, with a button that jumps to the problem.
 

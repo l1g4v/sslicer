@@ -1,0 +1,123 @@
+# sslicer
+
+Slicer for resin (SLA/MSLA) printers: a desktop app, an MCP server and a command line, all on the same Rust core.
+
+**No file from this program has been printed yet.** Printer profiles, exposure values and orientation are unverified on hardware. Watch the first layers of your first print.
+
+![Supports in the desktop app](docs/images/support.png)
+
+## Install
+
+There are no prebuilt packages. Build from source with [rustup](https://rustup.rs) (it fetches the pinned Rust 1.98.0), a C++ compiler and CMake:
+
+```
+cargo build --release
+```
+
+This makes three programs in `target/release`: `sslicer-gui`, `sslicer-mcp` and `sslicer`. Built and tested on Linux only; the code is meant to work on Windows and macOS too.
+
+## Quick start
+
+1. Run `sslicer-gui`, or `sslicer-gui model.stl`. Pick your printer and resin at the top left.
+2. **Import**: choose files or drop them on the window.
+3. **Prepare**: move, rotate, scale, repair, hollow. If a part is too big, "Split into pieces" previews the cuts first.
+4. **Support**: generate supports. Click the part to add one, drag a dot to move it, press Delete to remove it, then "Apply edits".
+5. **Slice**: check the layers. Areas that start in mid-air are circled in red and listed under "Check these".
+6. **Export**: save the print file.
+
+Press F1 for keys and mouse controls. Undo is Ctrl+Z.
+
+The same from a terminal:
+
+```
+sslicer support model.stl -o supported.stl
+sslicer export supported.stl --printer elegoo-mars-5-ultra -o model.goo
+```
+
+## MCP server
+
+`sslicer-mcp` speaks MCP over stdin/stdout. Client configuration:
+
+```json
+{
+  "mcpServers": {
+    "sslicer": {
+      "command": "/path/to/sslicer/target/release/sslicer-mcp",
+      "args": ["--allow-dir", "/home/me/models"]
+    }
+  }
+}
+```
+
+### File access
+
+Without `--allow-dir`, the server creates one private projects folder and can use only that:
+
+| System | Default folder |
+|---|---|
+| Linux | `$XDG_DATA_HOME/sslicer/projects`, normally `~/.local/share/sslicer/projects` |
+| macOS | `~/Library/Application Support/sslicer/projects` |
+| Windows | `%LOCALAPPDATA%\sslicer\projects` |
+
+On Linux and macOS its mode is set to 0700. `--allow-dir DIR` **replaces** the default folder; repeat it to allow several, and name the default folder too if you want to keep it. The folder must exist.
+
+- The folders in use are logged to stderr at startup and returned by `list_profiles`.
+- Relative paths start in the first allowed folder.
+- Paths are resolved first, so `..` and symlinks that lead outside are refused.
+- Existing files are kept unless the call sets `overwrite: true`.
+- The check happens before the file is opened. Do not allow a folder that untrusted local users can write to.
+
+### Tools
+
+`list_profiles`, `import_model`, `inspect_scene`, `transform`, `orient`, `arrange`, `repair`, `hollow`, `add_drain_hole`, `split_plan`, `split_apply`, `generate_supports`, `edit_supports`, `check_islands`, `slice`, `export`, `remove_part`, `undo`.
+
+The scene lives in memory and is lost when the server stops.
+
+## Formats and printers
+
+Import: STL, OBJ, 3MF. Export: the formats below, or STL.
+
+| Printer | Print file |
+|---|---|
+| Elegoo Mars 2 Pro | `.ctb` v4 |
+| Elegoo Mars 5 Ultra, Saturn 4 Ultra 16K | `.goo`, `.ctb` v5 encrypted |
+| Elegoo Saturn 3 Ultra | `.goo` |
+| Elegoo Saturn 2, Phrozen Sonic Mighty 8K | `.ctb` v5 encrypted |
+| Prusa SL1 / SL1S SPEED | `.sl1` / `.sl1s` |
+| Generic 4K / 8K (placeholders, edit before use) | `.goo`, `.ctb` v4 |
+
+UVtools 7.0.0 read sample files of each format correctly. Details: [docs/EXPORT.md](docs/EXPORT.md).
+
+To add or change a profile, put a TOML file in `printers/` or `resins/` inside `~/.config/sslicer` (`%APPDATA%\sslicer` on Windows, or `$SSLICER_CONFIG_DIR`). Copy one from `profiles/printers` to start. The app can save resin profiles itself.
+
+## Graphics card and fallback
+
+Slicing uses the graphics card through Vulkan, Metal or DirectX 12. In "Automatic", it switches to the processor when there is no usable card, when the card fails midway, or for single layers too complex for it. The result shows what was used. "Graphics card" gives an error instead of switching.
+
+The card is not always faster: a 650-layer test took 20 s on a GTX 1650 Ti and 11 s on the processor. Try both.
+
+The desktop app needs a graphics driver to open its window. The command line and MCP server do not.
+
+## Known limitations
+
+- Nothing has been printed, and no printer has loaded these files.
+- The app was checked on Linux in a virtual display. The system file dialogs, dropping files, and real Windows, macOS or Wayland desktops were not.
+- Projects cannot be saved. Export the plate as STL to keep supports; they become part of the mesh.
+- Cancel stops slicing and saving right away. Other steps finish in the background and their result is dropped.
+- Suction cups are not detected. Hollow parts need drain holes that you check yourself.
+- Automatic supports use more contacts than the targets in the spec. See [docs/SUPPORTS.md](docs/SUPPORTS.md).
+- Self-intersecting meshes are not detected. Splitting a 200,000-triangle part takes about 33 s. See [docs/MODEL_PREP.md](docs/MODEL_PREP.md).
+- Anycubic formats are not supported.
+
+## Development
+
+```
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+`crates/core` holds all slicing logic; `gui`, `mcp` and `cli` are thin. The end-to-end tests are `crates/core/tests/e2e.rs`, `crates/mcp/tests/client.rs` and the tests in `crates/gui/src/app.rs`.
+
+## License
+
+AGPL-3.0-or-later for our own code. `vendor/msla` is GPL-3.0-only, so built programs are under version 3 only. Read the encrypted CTB section of [docs/EXPORT.md](docs/EXPORT.md) before publishing binaries.

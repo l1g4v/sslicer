@@ -14,4 +14,8 @@ eframe = { workspace = true }
 env_logger = { workspace = true }
 glam = { workspace = true }
 log = { workspace = true }
+pollster = { workspace = true }
 rfd = { workspace = true }
+
+[dev-dependencies]
+egui_kittest = "0.38"

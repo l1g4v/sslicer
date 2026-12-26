@@ -35,9 +35,18 @@ const PIECES: [[f32; 3]; 6] = [
 pub enum Drag {
     Orbit,
     /// Sliding over the plate; `axis` limits it to X or Y.
-    Move { from: Vec3, axis: Option<usize> },
-    Turn { axis: usize, from: f32 },
-    Scale { axis: Option<usize>, from: f32 },
+    Move {
+        from: Vec3,
+        axis: Option<usize>,
+    },
+    Turn {
+        axis: usize,
+        from: f32,
+    },
+    Scale {
+        axis: Option<usize>,
+        from: f32,
+    },
     Anchor(u32),
     /// Box selection of anchors, from this corner.
     Box(Pos2),
@@ -61,8 +70,7 @@ fn angle(c: Pos2, p: Pos2) -> f32 {
 
 impl App {
     pub fn view3d(&mut self, ui: &mut Ui) {
-        let (rect, response) =
-            ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         if rect.width() < 8.0 || rect.height() < 8.0 {
             return;
         }
@@ -113,7 +121,8 @@ impl App {
         }
 
         let scene = self.scene(rect, preview);
-        ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(30, 33, 37));
+        ui.painter()
+            .rect_filled(rect, 0.0, Color32::from_rgb(30, 33, 37));
         ui.painter()
             .add(egui_wgpu::Callback::new_paint_callback(rect, scene));
         self.overlay(ui, rect, pointer.hover_pos(), preview);
@@ -493,7 +502,9 @@ impl App {
                 // Pull the pieces apart so the cuts are visible.
                 let c = item.mesh.bounds().map_or(Vec3::ZERO, |b| b.center());
                 for (n, piece) in pieces.iter().enumerate() {
-                    let away = plan.parts[n].bounds().map_or(Vec3::ZERO, |b| b.center() - c);
+                    let away = plan.parts[n]
+                        .bounds()
+                        .map_or(Vec3::ZERO, |b| b.center() - c);
                     draws.push(Draw {
                         mesh: piece.clone(),
                         model: Mat4::from_translation(away * 0.15),
@@ -512,7 +523,7 @@ impl App {
                 } else {
                     PART
                 },
-                mark: if self.step == Step::Support && item.supports.is_none() {
+                mark: if self.step >= Step::Support && item.supports.is_none() {
                     Mark::OutsideAndOverhang
                 } else {
                     Mark::Outside

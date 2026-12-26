@@ -282,9 +282,8 @@ impl Project {
             return Err(bad("gap must be 0 to 100 mm"));
         }
         let size = [printer.volume_mm[0], printer.volume_mm[1]];
-        let mut order: Vec<(usize, Aabb)> = (self.items.iter().map(Item::bounds))
-            .enumerate()
-            .collect();
+        let mut order: Vec<(usize, Aabb)> =
+            (self.items.iter().map(Item::bounds)).enumerate().collect();
         let area = |b: &Aabb| b.size().x * b.size().y;
         order.sort_by(|a, b| area(&b.1).total_cmp(&area(&a.1)).then(a.0.cmp(&b.0)));
         let mut plates: Vec<(Scene, Vec<usize>)> = Vec::new();

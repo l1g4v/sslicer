@@ -190,9 +190,9 @@ async fn full_workflow() {
 async fn model_tools_and_bad_input() {
     let base = folders("tools");
     let work = base.join("work");
-    let bar = cube(1.0).transformed(&sslicer_core::Transform::scale_nonuniform(
-        glam::Vec3::new(200.0, 40.0, 40.0),
-    ));
+    let bar = cube(1.0).transformed(&sslicer_core::Transform::scale_nonuniform(glam::Vec3::new(
+        200.0, 40.0, 40.0,
+    )));
     export_stl(&bar, work.join("bar.stl")).unwrap();
     let (client, _) = start(&base, &["--allow-dir", work.to_str().unwrap()]).await;
     let printer = "elegoo-mars-5-ultra";

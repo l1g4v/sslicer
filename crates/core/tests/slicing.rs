@@ -246,22 +246,19 @@ fn gpu_matches_cpu_pixels_on_supported_model() {
             device,
             antialias: 4,
         };
-        slice(
-            &scene,
-            &printer,
-            &resin,
-            &opts,
-            &JobCtx::new(),
-            &mut |l| {
-                out.push(l.expand(1001));
-                Ok::<(), Error>(())
-            },
-        )
+        slice(&scene, &printer, &resin, &opts, &JobCtx::new(), &mut |l| {
+            out.push(l.expand(1001));
+            Ok::<(), Error>(())
+        })
         .unwrap();
         out
     };
     for (i, (a, b)) in run(Device::Cpu).iter().zip(run(Device::Gpu)).enumerate() {
-        let wrong = a.iter().zip(&b).filter(|(a, b)| a.abs_diff(**b) > 2).count();
+        let wrong = a
+            .iter()
+            .zip(&b)
+            .filter(|(a, b)| a.abs_diff(**b) > 2)
+            .count();
         assert_eq!(wrong, 0, "layer {i}");
     }
 }

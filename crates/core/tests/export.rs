@@ -234,7 +234,9 @@ fn failed_export_leaves_nothing_and_keeps_old_file() {
     assert!(std::fs::read(&path).unwrap().starts_with(b"V3.0"));
     let leftovers = std::fs::read_dir(path.parent().unwrap())
         .unwrap()
-        .filter(|e| e.as_ref().unwrap().path().extension() == Some("tmp".as_ref()))
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        // Other tests write their own temporary files here at the same time.
+        .filter(|n| n.contains("keep.goo") && n.ends_with(".tmp"))
         .count();
     assert_eq!(leftovers, 0);
 }

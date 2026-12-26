@@ -77,9 +77,7 @@ fn import_support_slice_export_decode() {
     assert_eq!(item.bounds().min.z, 0.0);
 
     let ctx = JobCtx::new();
-    let sliced = project
-        .slice(0, &printer(), &resin(), &CPU, &ctx)
-        .unwrap();
+    let sliced = project.slice(0, &printer(), &resin(), &CPU, &ctx).unwrap();
     assert_eq!(sliced.len(), 130); // 5 mm lift + 8 mm part at 0.1 mm
     assert!(sliced.islands.is_empty(), "{:?}", sliced.islands);
 
@@ -118,16 +116,22 @@ fn floating_part_is_reported_and_bounds_are_enforced() {
     let mut project = Project::default();
     let id = project.add("two", floating, 0);
     let ctx = JobCtx::new();
-    let sliced = project
-        .slice(0, &printer(), &resin(), &CPU, &ctx)
-        .unwrap();
+    let sliced = project.slice(0, &printer(), &resin(), &CPU, &ctx).unwrap();
     assert_eq!(sliced.islands.len(), 1);
-    assert_eq!(sliced.islands[0].1.layer, 60);
+    let island = sliced.islands[0].1;
+    assert_eq!(island.layer, 60);
+    // Centre of the floating cube: import does not move meshes given to `add`.
+    let at = island.pos.truncate();
+    assert!(at.distance(glam::Vec2::new(10.0, 0.0)) < 0.1, "{at}");
 
     project.move_by(id, 500.0, 0.0).unwrap();
     assert!(project.get(id).unwrap().out_of_bounds(&printer()));
     let err = project.slice(0, &printer(), &resin(), &CPU, &ctx).err();
-    assert!(err.unwrap().to_string().contains("outside the build volume"));
+    assert!(
+        err.unwrap()
+            .to_string()
+            .contains("outside the build volume")
+    );
 
     project.move_by(id, -500.0, 0.0).unwrap();
     ctx.cancel();

@@ -283,7 +283,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut p = match (&loaded, params) {
                 (Some(set), _) => set.params.clone(),
                 (None, Some(f)) => toml::from_str(&std::fs::read_to_string(f)?)?,
-                (None, None) => SupportParams::preset(preset).with_film(find_printer(&printer)?.film),
+                (None, None) => {
+                    SupportParams::preset(preset).with_film(find_printer(&printer)?.film)
+                }
             };
             p.mode = mode.unwrap_or(p.mode);
             p.allow_part_landing |= allow_landing;
@@ -439,7 +441,10 @@ fn print_report(r: &support::Report, lattice: bool) {
         r.tiny_islands
     );
     for i in &r.islands {
-        println!("  island: layer {} at {:.2} ({:.2} mm²)", i.layer, i.pos, i.area_mm2);
+        println!(
+            "  island: layer {} at {:.2} ({:.2} mm²)",
+            i.layer, i.pos, i.area_mm2
+        );
     }
     for u in &r.unrouted {
         println!("  unrouted anchor {} at {:.2}", u.id, u.pos);

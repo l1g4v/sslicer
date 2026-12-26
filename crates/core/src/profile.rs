@@ -292,7 +292,9 @@ pub fn config_dir() -> Option<PathBuf> {
 /// replaces the built-in one with the same id; unusable files are logged and skipped.
 pub fn printers() -> Vec<Printer> {
     let mut all = builtin_printers();
-    merge(&mut all, user_files("printers", Printer::validate), |p| &p.id);
+    merge(&mut all, user_files("printers", Printer::validate), |p| {
+        &p.id
+    });
     all
 }
 

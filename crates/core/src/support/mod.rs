@@ -620,7 +620,15 @@ pub fn find_islands(meshes: &[Mesh], cell_mm: f32, layer_height: f32) -> (Vec<Is
                 tiny += 1;
                 continue;
             }
-            let c = raster.pos(comp.cells[comp.cells.len() / 2]);
+            // The cell nearest the centroid, which may lie outside a bent island.
+            let at = || comp.cells.iter().map(|&c| raster.pos(c));
+            let mean = at().sum::<Vec2>() / comp.cells.len() as f32;
+            let c = at()
+                .min_by(|a, b| {
+                    a.distance_squared(mean)
+                        .total_cmp(&b.distance_squared(mean))
+                })
+                .unwrap_or(mean);
             islands.push(Island {
                 layer: layer.k,
                 pos: c.extend((layer.k as f32 + 0.5) * raster.lh),
