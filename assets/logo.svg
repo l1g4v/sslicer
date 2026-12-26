@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="sslicer logo: a resin drop cut into layers">
+  <title>sslicer</title>
+  <defs>
+    <linearGradient id="g" x1="0" y1="16" x2="0" y2="236" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2dd4bf"/>
+      <stop offset="0.55" stop-color="#6366f1"/>
+      <stop offset="1" stop-color="#7c3aed"/>
+    </linearGradient>
+    <clipPath id="drop">
+      <path d="M128 16C128 16 52 104 52 160a76 76 0 0 0 152 0C204 104 128 16 128 16Z"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#drop)" fill="url(#g)">
+    <rect x="0" y="16"  width="256" height="36"/>
+    <rect x="0" y="62"  width="256" height="36"/>
+    <rect x="0" y="108" width="256" height="36"/>
+    <rect x="0" y="154" width="256" height="36"/>
+    <rect x="0" y="200" width="256" height="36"/>
+  </g>
+</svg>
