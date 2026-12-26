@@ -1,0 +1,1316 @@
+//! Bars, the step panel and the layer preview.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use eframe::egui::{
+    self, Align, Button, Color32, ComboBox, Context, DragValue, Grid, Key, Layout, RichText,
+    Sense, Slider, Stroke, TextEdit, Ui,
+};
+use glam::{EulerRot, Quat, Vec3};
+use sslicer_core::prep::split::{PegOptions, SplitOptions};
+use sslicer_core::support::{Cross, Mode, Preset, SupportParams};
+use sslicer_core::{Device, SliceGrid, Transform, profile};
+
+use crate::app::{ACCENT, App, BAD, Notice, STEPS, Step, Tool, WARN};
+use crate::layer;
+
+fn heading(ui: &mut Ui, text: &str) {
+    ui.add_space(4.0);
+    ui.label(RichText::new(text).strong().size(16.0));
+}
+
+/// The main action of a step.
+fn primary(ui: &mut Ui, enabled: bool, text: &str) -> egui::Response {
+    let button = Button::new(RichText::new(text).strong().color(Color32::WHITE))
+        .fill(Color32::from_rgb(24, 118, 110))
+        .min_size(egui::vec2(0.0, 34.0));
+    ui.vertical_centered_justified(|ui| ui.add_enabled(enabled, button))
+        .inner
+}
+
+/// One labelled number in a two-column grid.
+fn number(ui: &mut Ui, label: &str, v: &mut f32, lo: f32, hi: f32, unit: &str) -> bool {
+    let l = ui.label(label);
+    let speed = ((hi - lo) / 400.0).clamp(0.005, 0.5);
+    let changed = ui
+        .add(
+            DragValue::new(v)
+                .range(lo..=hi)
+                .speed(speed)
+                .max_decimals(3)
+                .suffix(unit.to_string()),
+        )
+        .labelled_by(l.id)
+        .changed();
+    ui.end_row();
+    changed
+}
+
+/// A number that reports its new value once, when dragging or typing ends, so an
+/// edit is one undo step.
+fn settled(
+    ui: &mut Ui,
+    current: f32,
+    style: impl FnOnce(DragValue<'_>) -> DragValue<'_>,
+) -> egui::InnerResponse<Option<f32>> {
+    let id = ui.next_auto_id();
+    let mut v = ui.data(|d| d.get_temp(id)).unwrap_or(current);
+    let r = ui.add(style(DragValue::new(&mut v)).update_while_editing(false));
+    if r.dragged() {
+        ui.data_mut(|d| d.insert_temp(id, v));
+        return egui::InnerResponse::new(None, r);
+    }
+    ui.data_mut(|d| d.remove::<f32>(id));
+    let done = (r.drag_stopped() || r.changed()) && v != current;
+    egui::InnerResponse::new(done.then_some(v), r)
+}
+
+fn duration(seconds: f32) -> String {
+    let m = (seconds / 60.0).round() as u32;
+    if m < 60 {
+        format!("{m} min")
+    } else {
+        format!("{} h {} min", m / 60, m % 60)
+    }
+}
+
+impl App {
+    pub fn top_bar(&mut self, ui: &mut Ui) {
+        egui::Panel::top("steps").show(ui, |ui| {
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                for (n, (step, name)) in STEPS.into_iter().enumerate() {
+                    let text = RichText::new(format!("{}  {name}", n + 1)).size(15.0);
+                    let button =
+                        Button::selectable(self.step == step, text).min_size(egui::vec2(98.0, 32.0));
+                    let why = if step == Step::Export {
+                        "Slice the plate first"
+                    } else {
+                        "Open a model first"
+                    };
+                    if ui
+                        .add_enabled(self.can_open(step), button)
+                        .on_disabled_hover_text(why)
+                        .clicked()
+                    {
+                        self.go_to(&ui.ctx().clone(), step);
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Help").on_hover_text("F1").clicked() {
+                        self.show_help = !self.show_help;
+                    }
+                    ui.add_enabled_ui(self.job.is_none(), |ui| {
+                        if ui.button("Redo").on_hover_text("Ctrl+Shift+Z").clicked() {
+                            self.redo();
+                        }
+                        if ui.button("Undo").on_hover_text("Ctrl+Z").clicked() {
+                            self.undo();
+                        }
+                    });
+                    let plates = self.project.plates();
+                    if plates > 1 && self.job.is_none() {
+                        ui.separator();
+                        let mut to = self.plate;
+                        if ui
+                            .add_enabled(to + 1 < plates, Button::new("Next plate"))
+                            .clicked()
+                        {
+                            to += 1;
+                        }
+                        ui.label(format!("Plate {} of {plates}", self.plate + 1));
+                        if ui.add_enabled(to > 0, Button::new("Previous")).clicked() {
+                            to -= 1;
+                        }
+                        self.show_plate(to);
+                    }
+                });
+            });
+            ui.add_space(2.0);
+        });
+    }
+
+    pub fn status_bar(&mut self, ui: &mut Ui) {
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.set_min_height(28.0);
+                if let Some(job) = &self.job {
+                    ui.label(format!("{}…", job.label));
+                    match job.progress() {
+                        Some(f) => {
+                            ui.add(
+                                egui::ProgressBar::new(f)
+                                    .desired_width(260.0)
+                                    .fill(ACCENT)
+                                    .show_percentage(),
+                            );
+                        }
+                        None => {
+                            ui.spinner();
+                        }
+                    }
+                    if ui.button("Cancel").on_hover_text("Esc").clicked() {
+                        self.cancel();
+                    }
+                    return;
+                }
+                let mut close = false;
+                match &self.notice {
+                    Some(n) => {
+                        let (text, color) = match n {
+                            Notice::Info(t) => (t, ui.visuals().text_color()),
+                            Notice::Error(t) => (t, BAD),
+                        };
+                        close = ui.button("Close").clicked();
+                        ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+                    }
+                    None => {
+                        let parts = self.project.on_plate(self.plate).count();
+                        ui.weak(format!(
+                            "{}   {}   {parts} part{} on this plate",
+                            self.printer.name,
+                            self.resin.name,
+                            if parts == 1 { "" } else { "s" },
+                        ));
+                    }
+                }
+                if close {
+                    self.notice = None;
+                }
+            });
+            ui.add_space(3.0);
+        });
+    }
+
+    pub fn side_panel(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        egui::Panel::left("panel")
+            .resizable(false)
+            .exact_size(330.0)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(6.0);
+                        ui.add_enabled_ui(self.job.is_none(), |ui| {
+                            self.profiles(ui);
+                            ui.separator();
+                            match self.step {
+                                Step::Import => self.import_step(ui, &ctx),
+                                Step::Prepare => self.prepare_step(ui, &ctx),
+                                Step::Support => self.support_step(ui, &ctx),
+                                Step::Slice => self.slice_step(ui, &ctx),
+                                Step::Export => self.export_step(ui, &ctx),
+                            }
+                            self.warnings(ui, &ctx);
+                        });
+                        ui.add_space(12.0);
+                    });
+            });
+    }
+
+    fn profiles(&mut self, ui: &mut Ui) {
+        let mut printer = None;
+        let mut resin = None;
+        Grid::new("profiles").num_columns(2).show(ui, |ui| {
+            ui.label("Printer");
+            ComboBox::from_id_salt("printer")
+                .width(248.0)
+                .selected_text(&self.printer.name)
+                .show_ui(ui, |ui| {
+                    for p in &self.printers {
+                        let [x, y, z] = p.volume_mm;
+                        if ui
+                            .selectable_label(p.id == self.printer.id, &p.name)
+                            .on_hover_text(format!("{x:.0} x {y:.0} x {z:.0} mm"))
+                            .clicked()
+                        {
+                            printer = Some(p.clone());
+                        }
+                    }
+                });
+            ui.end_row();
+            ui.label("Resin");
+            ComboBox::from_id_salt("resin")
+                .width(248.0)
+                .selected_text(&self.resin.name)
+                .show_ui(ui, |ui| {
+                    for r in &self.resins {
+                        if ui
+                            .selectable_label(r.name == self.resin.name, &r.name)
+                            .clicked()
+                        {
+                            resin = Some(r.clone());
+                        }
+                    }
+                });
+            ui.end_row();
+        });
+        if let Some(p) = printer {
+            self.set_printer(p);
+        }
+        if let Some(r) = resin {
+            self.resin = r;
+            self.clear_slices();
+        }
+    }
+
+    fn part_list(&mut self, ui: &mut Ui) {
+        let mut pick = None;
+        for item in self.project.on_plate(self.plate) {
+            let Some(info) = self.info_of(item.id) else {
+                continue;
+            };
+            let s = info.bounds.size();
+            let mut text = format!(
+                "{}\n{:.1} x {:.1} x {:.1} mm, {:.1} ml",
+                item.name, s.x, s.y, s.z, info.volume_ml
+            );
+            if item.supports.is_some() {
+                text += ", with supports";
+            }
+            let button = Button::selectable(self.selected == Some(item.id), text)
+                .min_size(egui::vec2(ui.available_width(), 0.0));
+            if ui.add(button).clicked() {
+                pick = Some(item.id);
+            }
+        }
+        if let Some(id) = pick
+            && self.selected != Some(id)
+        {
+            if self.draft.is_some() {
+                self.notice = Some(Notice::Info(
+                    "Apply or discard the support edits first.".into(),
+                ));
+                return;
+            }
+            self.selected = Some(id);
+            self.anchors.clear();
+            self.orientations = None;
+            self.plan = None;
+        }
+    }
+
+    fn import_step(&mut self, ui: &mut Ui, ctx: &Context) {
+        heading(ui, "Open a model");
+        ui.label("STL, OBJ or 3MF, in millimetres. You can also drop files on the window.");
+        if primary(ui, true, "Choose files").clicked() {
+            self.open_dialog(ctx);
+        }
+        ui.horizontal(|ui| {
+            let field = TextEdit::singleline(&mut self.import_path)
+                .hint_text("or type a file path")
+                .desired_width(ui.available_width() - 66.0);
+            let entered =
+                ui.add(field).lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let ready = !self.import_path.trim().is_empty();
+            if (ui.add_enabled(ready, Button::new("Open")).clicked() || entered) && ready {
+                let path = PathBuf::from(self.import_path.trim());
+                self.import_path.clear();
+                self.import(ctx, vec![path]);
+            }
+        });
+        if !self.project.items.is_empty() {
+            heading(ui, "On this plate");
+            self.part_list(ui);
+            self.next(ui, ctx, Step::Prepare, true);
+        }
+    }
+
+    /// `ready` highlights the button once this step's own work is done.
+    fn next(&mut self, ui: &mut Ui, ctx: &Context, step: Step, ready: bool) {
+        let name = STEPS.iter().find(|s| s.0 == step).map_or("", |s| s.1);
+        ui.add_space(8.0);
+        let text = format!("Next: {name}");
+        let clicked = if ready {
+            primary(ui, true, &text).clicked()
+        } else {
+            ui.vertical_centered_justified(|ui| ui.button(text).clicked())
+                .inner
+        };
+        if clicked {
+            self.go_to(ctx, step);
+        }
+    }
+
+    fn prepare_step(&mut self, ui: &mut Ui, ctx: &Context) {
+        heading(ui, "Parts");
+        self.part_list(ui);
+        let Some(id) = self.selected else {
+            ui.weak("Select a part to change it.");
+            return;
+        };
+        ui.horizontal(|ui| {
+            if ui.button("Duplicate").on_hover_text("Ctrl+D").clicked() {
+                self.selected = self.edit(|p| p.duplicate(id)).or(self.selected);
+            }
+            if ui.button("Remove").on_hover_text("Delete").clicked() {
+                self.edit(|p| p.remove(id));
+            }
+            if ui
+                .button("Arrange all")
+                .on_hover_text("Lay out all parts, on several plates if needed")
+                .clicked()
+            {
+                let printer = self.printer.clone();
+                self.edit(|p| p.arrange(&printer, 5.0));
+            }
+        });
+        let Some(item) = self.item() else { return };
+        let (broken, supported) = (item.defects != (0, 0), item.supports.is_some());
+        if broken {
+            ui.colored_label(WARN, "The surface has gaps or loose edges.");
+            if ui.button("Repair").clicked() {
+                self.spawn_edit(
+                    ctx,
+                    "Repairing",
+                    move |p| p.repair(id),
+                    |app, r| {
+                        app.notice = Some(Notice::Info(format!(
+                            "Repaired: {} points merged, {} faces removed, {} flipped, {} holes \
+                             filled.",
+                            r.welded, r.dropped, r.flipped, r.holes_filled
+                        )));
+                    },
+                );
+            }
+        }
+
+        heading(ui, "Place");
+        ui.horizontal(|ui| {
+            for (tool, name, key) in [
+                (Tool::Move, "Move", "M"),
+                (Tool::Rotate, "Rotate", "R"),
+                (Tool::Scale, "Scale", "S"),
+            ] {
+                let button = Button::selectable(self.tool == tool, name)
+                    .frame_when_inactive(true)
+                    .min_size(egui::vec2(70.0, 28.0));
+                if ui.add(button).on_hover_text(key).clicked() {
+                    self.tool = tool;
+                }
+            }
+        });
+        if supported && self.tool != Tool::Move {
+            ui.weak("Turning or resizing removes this part's supports.");
+        }
+        match self.tool {
+            Tool::Move => self.move_fields(ui, id),
+            Tool::Rotate => self.rotate_fields(ui, ctx, id),
+            Tool::Scale => self.scale_fields(ui, id),
+            Tool::Drain => {}
+        }
+
+        ui.add_space(4.0);
+        ui.collapsing("Hollow and drain holes", |ui| {
+            Grid::new("hollow").num_columns(2).show(ui, |ui| {
+                number(ui, "Wall", &mut self.hollow.wall, 0.4, 20.0, " mm");
+                number(ui, "Hole width", &mut self.hollow.drain_diameter, 1.0, 20.0, " mm");
+                let l = ui.label("Holes per cavity");
+                ui.add(DragValue::new(&mut self.hollow.drain_holes).range(0..=6))
+                    .labelled_by(l.id);
+                ui.end_row();
+            });
+            if self.hollow.drain_holes == 0 {
+                ui.colored_label(WARN, "Without holes, liquid resin stays trapped inside.");
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Hollow part").clicked() {
+                    let opts = self.hollow;
+                    self.spawn_edit(
+                        ctx,
+                        "Hollowing",
+                        move |p| p.hollow(id, &opts),
+                        |app, (cavities, holes)| {
+                            app.notice = Some(Notice::Info(format!(
+                                "Hollowed: {cavities} cavities, {holes} drain holes."
+                            )));
+                        },
+                    );
+                }
+                let placing = self.tool == Tool::Drain;
+                let button =
+                    Button::selectable(placing, "Place a hole").frame_when_inactive(true);
+                if ui.add(button).clicked() {
+                    self.tool = if placing { Tool::Move } else { Tool::Drain };
+                }
+            });
+        });
+        let outside = self.info_of(id).is_some_and(|i| {
+            let (s, v) = (i.bounds.size(), self.printer.volume_mm);
+            s.x > v[0] || s.y > v[1] || s.z > v[2]
+        });
+        egui::CollapsingHeader::new("Split into pieces")
+            .open((outside && self.plan.is_none()).then_some(true))
+            .show(ui, |ui| self.split_fields(ui, ctx, id, outside));
+        self.next(ui, ctx, Step::Support, true);
+    }
+
+    fn move_fields(&mut self, ui: &mut Ui, id: u32) {
+        let Some(info) = self.info_of(id) else { return };
+        let c = info.bounds.center();
+        let mut to = [c.x, c.y];
+        let mut done = false;
+        ui.horizontal(|ui| {
+            for (v, name) in to.iter_mut().zip(["X ", "Y "]) {
+                let set = settled(ui, *v, |d| {
+                    d.prefix(name).suffix(" mm").max_decimals(2)
+                });
+                if let Some(new) = set.inner {
+                    (*v, done) = (new, true);
+                }
+            }
+            if ui.button("Centre").clicked() {
+                (to, done) = ([0.0; 2], true);
+            }
+        });
+        if done {
+            self.edit(|p| p.move_by(id, to[0] - c.x, to[1] - c.y));
+        }
+    }
+
+    fn rotate_fields(&mut self, ui: &mut Ui, ctx: &Context, id: u32) {
+        let mut turn = None;
+        ui.horizontal(|ui| {
+            for (v, name) in self.rotate_by.iter_mut().zip(["X ", "Y ", "Z "]) {
+                ui.add(DragValue::new(v).prefix(name).suffix("°").range(-360.0..=360.0));
+            }
+            if ui.button("Apply").clicked() {
+                turn = Some(std::mem::take(&mut self.rotate_by));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Quarter turn");
+            for (i, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+                if ui.button(name).clicked() {
+                    let mut r = [0.0; 3];
+                    r[i] = 90.0;
+                    turn = Some(r);
+                }
+            }
+        });
+        if let Some(r) = turn {
+            let [x, y, z] = r.map(f32::to_radians);
+            self.edit(|p| p.rotate(id, Quat::from_euler(EulerRot::XYZEx, x, y, z)));
+        }
+        if ui
+            .button("Find a good orientation")
+            .on_hover_text("Less support area and smaller layers")
+            .clicked()
+        {
+            let project = self.project.clone();
+            self.spawn(ctx, "Comparing orientations", move |_| {
+                let all = project.orientations(id)?;
+                Ok(Box::new(move |app: &mut App| {
+                    app.orientations = Some((id, all));
+                }))
+            });
+        }
+        let mut apply = None;
+        if let Some((part, all)) = &self.orientations
+            && *part == id
+        {
+            for (n, o) in all.iter().enumerate() {
+                let text = format!(
+                    "{}. support {:.0} mm², layer {:.0} mm², height {:.0} mm",
+                    n + 1,
+                    o.support_area,
+                    o.peak_area,
+                    o.height
+                );
+                if ui.button(text).clicked() {
+                    apply = Some(o.rotation);
+                }
+            }
+        }
+        if let Some(r) = apply {
+            self.edit(|p| p.rotate(id, r));
+        }
+    }
+
+    fn scale_fields(&mut self, ui: &mut Ui, id: u32) {
+        let mut apply = false;
+        ui.horizontal(|ui| {
+            let linked = self.scale_linked;
+            for (i, name) in ["X ", "Y ", "Z "].into_iter().enumerate() {
+                let r = ui.add(
+                    DragValue::new(&mut self.scale_percent[i])
+                        .prefix(name)
+                        .suffix(" %")
+                        .range(1.0..=10000.0)
+                        .max_decimals(1),
+                );
+                if r.changed() && linked {
+                    self.scale_percent = [self.scale_percent[i]; 3];
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.scale_linked, "Keep proportions");
+            apply = ui.button("Apply").clicked();
+        });
+        if apply {
+            let s = Vec3::from(std::mem::replace(&mut self.scale_percent, [100.0; 3])) / 100.0;
+            self.edit(|p| p.transform(id, Transform::scale_nonuniform(s)));
+        }
+        ui.horizontal(|ui| {
+            ui.label("Mirror");
+            for (name, axis) in [("X", Vec3::X), ("Y", Vec3::Y), ("Z", Vec3::Z)] {
+                if ui.button(name).clicked() {
+                    self.edit(|p| p.transform(id, Transform::mirror(axis)));
+                }
+            }
+        });
+    }
+
+    fn split_fields(&mut self, ui: &mut Ui, ctx: &Context, id: u32, outside: bool) {
+        if outside {
+            ui.colored_label(WARN, "This part is larger than the build volume.");
+        } else {
+            ui.weak("The part fits, so no cuts are needed.");
+        }
+        ui.checkbox(&mut self.pegs, "Add alignment pegs");
+        if ui
+            .add_enabled(outside, Button::new("Preview cuts"))
+            .clicked()
+        {
+            let mut opts = SplitOptions::new(self.printer.volume_mm);
+            opts.pegs = self.pegs.then(PegOptions::default);
+            let project = self.project.clone();
+            self.spawn(ctx, "Planning cuts", move |_| {
+                let plan = project.plan_split(id, &opts)?;
+                let pieces = plan.parts.iter().cloned().map(Arc::new).collect();
+                Ok(Box::new(move |app: &mut App| {
+                    app.plan = Some((id, plan, pieces));
+                }))
+            });
+        }
+        let Some((part, plan, _)) = &self.plan else {
+            return;
+        };
+        if *part != id {
+            return;
+        }
+        ui.label(format!(
+            "{} cuts, {} pieces, {} pegs",
+            plan.cuts.len(),
+            plan.parts.len(),
+            plan.connectors.len()
+        ));
+        let mut apply = false;
+        let mut discard = false;
+        ui.horizontal(|ui| {
+            apply = ui.button("Split and arrange").clicked();
+            discard = ui.button("Discard").clicked();
+        });
+        if apply && let Some((id, plan, _)) = self.plan.take() {
+            let printer = self.printer.clone();
+            self.spawn_edit(
+                ctx,
+                "Splitting",
+                move |p| {
+                    p.apply_split(id, &plan)?;
+                    p.arrange(&printer, 5.0)
+                },
+                |app, plates| {
+                    app.show_plate(0);
+                    app.notice = Some(Notice::Info(format!(
+                        "The pieces are on {plates} plates. Slice and export each one."
+                    )));
+                },
+            );
+        } else if discard {
+            self.plan = None;
+        }
+    }
+
+    fn support_step(&mut self, ui: &mut Ui, ctx: &Context) {
+        heading(ui, "Supports");
+        let old = self.preset;
+        ui.horizontal(|ui| {
+            for (preset, name) in [
+                (Preset::Light, "Light"),
+                (Preset::Medium, "Medium"),
+                (Preset::Heavy, "Heavy"),
+            ] {
+                let button = Button::selectable(self.preset == preset, name)
+                    .frame_when_inactive(true)
+                    .min_size(egui::vec2(82.0, 28.0));
+                if ui.add(button).clicked() {
+                    self.preset = preset;
+                }
+            }
+        });
+        if self.preset != old {
+            self.params = SupportParams::preset(self.preset).with_film(self.printer.film);
+        }
+        ui.collapsing("Advanced", |ui| self.support_params(ui));
+
+        let has = self.item().is_some_and(|i| i.supports.is_some());
+        let several = self.project.on_plate(self.plate).count() > 1;
+        if self.draft.is_none() {
+            let text = if has {
+                "Generate again"
+            } else {
+                "Generate supports"
+            };
+            if primary(ui, self.selected.is_some(), text)
+                .on_hover_text("Supports placed or moved by hand are kept")
+                .clicked()
+            {
+                self.generate_supports(ctx, false);
+            }
+            if several && ui.button("Generate for all parts").clicked() {
+                self.generate_supports(ctx, true);
+            }
+        } else {
+            ui.colored_label(WARN, "Support edits are not applied yet.");
+            if primary(ui, true, "Apply edits").clicked() {
+                self.apply_draft(ctx);
+            }
+            if ui.button("Discard edits").clicked() {
+                self.draft = None;
+                self.anchors.clear();
+            }
+        }
+        if several {
+            heading(ui, "Part");
+            self.part_list(ui);
+        }
+        if has {
+            if !self.anchors.is_empty() {
+                self.anchor_fields(ui);
+            }
+            if self.draft.is_none()
+                && let Some(s) = self.item().and_then(|i| i.supports.clone())
+            {
+                heading(ui, "Result");
+                ui.label(format!(
+                    "{} contact points, {}, {:.2} ml",
+                    s.report.anchor_count,
+                    if s.lattice { "lattice" } else { "bars" },
+                    s.report.support_volume_mm3 / 1000.0
+                ));
+                ui.horizontal(|ui| {
+                    for (color, name) in [
+                        ([242, 158, 56], "island"),
+                        ([92, 204, 133], "overhang"),
+                        ([102, 158, 250], "by hand"),
+                        ([240, 77, 66], "failed"),
+                    ] {
+                        let [r, g, b] = color;
+                        let (at, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), Sense::hover());
+                        ui.painter()
+                            .circle_filled(at.center(), 4.0, Color32::from_rgb(r, g, b));
+                        ui.weak(name);
+                    }
+                });
+                if ui.button("Remove supports").clicked()
+                    && let Some(id) = self.selected
+                {
+                    self.edit(|p| p.clear_supports(id));
+                }
+            }
+        } else {
+            ui.weak("Orange areas overhang and may need support.");
+        }
+        self.next(ui, ctx, Step::Slice, has && self.draft.is_none());
+    }
+
+    fn anchor_fields(&mut self, ui: &mut Ui) {
+        heading(ui, "Selected contacts");
+        let ids = self.anchors.clone();
+        let Some(set) = self.anchor_set() else { return };
+        let picked = || set.anchors.iter().filter(|a| ids.contains(&a.id));
+        let Some(first) = picked().next() else { return };
+        let mut tip = first.tip_diameter.unwrap_or(set.params.tip_diameter_mm);
+        let mut locked = picked().all(|a| a.locked);
+        let max = set.params.tip_base_diameter_mm - 0.05;
+        ui.label(format!("{} selected", ids.len()));
+        let (mut new_tip, mut lock) = (false, false);
+        Grid::new("anchor").num_columns(2).show(ui, |ui| {
+            let l = ui.label("Contact width");
+            let r = settled(ui, tip, |d| d.range(0.1..=max).speed(0.01).suffix(" mm"));
+            r.response.labelled_by(l.id);
+            if let Some(v) = r.inner {
+                (tip, new_tip) = (v, true);
+            }
+            ui.end_row();
+            lock = ui
+                .checkbox(&mut locked, "Keep when generating again")
+                .changed();
+            ui.end_row();
+        });
+        if new_tip {
+            self.edit_anchors(|s| {
+                for &id in &ids {
+                    s.set_tip(id, Some(tip));
+                }
+            });
+        }
+        if lock {
+            self.edit_anchors(|s| {
+                for &id in &ids {
+                    s.set_locked(id, locked);
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Delete").on_hover_text("Delete").clicked() {
+                self.delete_anchors();
+            }
+            if ui
+                .button("No supports here")
+                .on_hover_text("Delete these and keep the area free of automatic supports")
+                .clicked()
+            {
+                self.block_selected_anchors();
+            }
+        });
+    }
+
+    fn support_params(&mut self, ui: &mut Ui) {
+        let p = &mut self.params;
+        Grid::new("support").num_columns(2).show(ui, |ui| {
+            ui.label("Structure");
+            ComboBox::from_id_salt("mode")
+                .selected_text(match p.mode {
+                    Mode::Auto => "Automatic",
+                    Mode::Lattice => "Lattice",
+                    Mode::Tree => "Tree",
+                    Mode::Bar => "Bars",
+                    Mode::Grid => "Plain grid",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut p.mode, Mode::Auto, "Automatic");
+                    ui.selectable_value(&mut p.mode, Mode::Lattice, "Lattice");
+                    ui.selectable_value(&mut p.mode, Mode::Tree, "Tree");
+                    ui.selectable_value(&mut p.mode, Mode::Bar, "Bars");
+                });
+            ui.end_row();
+            ui.label("Bar bracing");
+            ComboBox::from_id_salt("cross")
+                .selected_text(match p.cross {
+                    Cross::Mst => "Shortest links",
+                    Cross::Min2 => "Two nearest",
+                    Cross::Border => "Outer ring",
+                    Cross::Off => "None",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut p.cross, Cross::Mst, "Shortest links");
+                    ui.selectable_value(&mut p.cross, Cross::Min2, "Two nearest");
+                    ui.selectable_value(&mut p.cross, Cross::Border, "Outer ring");
+                    ui.selectable_value(&mut p.cross, Cross::Off, "None");
+                });
+            ui.end_row();
+            number(ui, "Lift", &mut p.z_lift_mm, 0.0, 50.0, " mm");
+            number(ui, "Overhang angle", &mut p.critical_angle_deg, 5.0, 85.0, "°");
+            number(ui, "Contact spacing", &mut p.anchor_distance_mm, 0.5, 10.0, " mm");
+            number(ui, "Edge spacing", &mut p.border_anchor_distance_mm, 0.5, 10.0, " mm");
+            number(ui, "Lowest spacing", &mut p.lowest_anchor_distance_mm, 0.3, 10.0, " mm");
+            number(ui, "Lowest zone", &mut p.reinforce_height_mm, 0.0, 20.0, " mm");
+            number(ui, "Contact width", &mut p.tip_diameter_mm, 0.1, 2.0, " mm");
+            number(ui, "Contact depth", &mut p.tip_depth_mm, 0.0, 1.0, " mm");
+            number(ui, "Tip length", &mut p.tip_length_mm, 0.5, 10.0, " mm");
+            number(ui, "Tip base width", &mut p.tip_base_diameter_mm, 0.2, 5.0, " mm");
+            number(ui, "Contact ball", &mut p.ball_diameter_mm, 0.0, 3.0, " mm");
+            number(ui, "Bar width", &mut p.strut_diameter_mm, 0.3, 6.0, " mm");
+            number(ui, "Lattice cell", &mut p.diamond_width_mm, 4.0, 40.0, " mm");
+            number(ui, "Lattice angle", &mut p.diamond_angle_deg, 30.0, 80.0, "°");
+            number(ui, "Foot radius", &mut p.foot_radius_mm, 0.2, 10.0, " mm");
+            number(ui, "Raft height", &mut p.base_height_mm, 0.2, 5.0, " mm");
+            number(ui, "Raft margin", &mut p.base_offset_mm, 0.0, 20.0, " mm");
+            number(ui, "Clearance", &mut p.clearance_mm, 0.1, 5.0, " mm");
+            number(ui, "Safety factor", &mut p.safety_factor, 0.1, 10.0, "");
+        });
+        ui.checkbox(
+            &mut p.allow_part_landing,
+            "Let supports stand on the part when needed",
+        );
+        if ui.button("Reset to preset").clicked() {
+            *p = SupportParams::preset(self.preset).with_film(self.printer.film);
+        }
+        if let Err(e) = p.validate() {
+            ui.colored_label(BAD, e);
+        }
+    }
+
+    fn slice_step(&mut self, ui: &mut Ui, ctx: &Context) {
+        heading(ui, "Slice");
+        let mut stale = false;
+        Grid::new("slice").num_columns(2).show(ui, |ui| {
+            ui.label("Slice on");
+            ComboBox::from_id_salt("device")
+                .selected_text(match self.options.device {
+                    Device::Auto => "Automatic",
+                    Device::Gpu => "Graphics card",
+                    Device::Cpu => "Processor",
+                })
+                .show_ui(ui, |ui| {
+                    for (d, name) in [
+                        (Device::Auto, "Automatic"),
+                        (Device::Gpu, "Graphics card"),
+                        (Device::Cpu, "Processor"),
+                    ] {
+                        ui.selectable_value(&mut self.options.device, d, name);
+                    }
+                });
+            ui.end_row();
+        });
+        ui.collapsing("Advanced", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Edge smoothing");
+                for n in [1, 2, 4, 8] {
+                    let name = if n == 1 { "off".into() } else { format!("{n}x") };
+                    stale |= ui
+                        .selectable_value(&mut self.options.antialias, n, name)
+                        .changed();
+                }
+            });
+            stale |= self.resin_fields(ui);
+        });
+        if stale {
+            self.clear_slices();
+        }
+        if primary(ui, true, "Slice this plate").clicked() {
+            self.slice(ctx);
+        }
+        self.slice_result(ui);
+        if self.sliced.is_some() {
+            self.next(ui, ctx, Step::Export, true);
+        }
+    }
+
+    /// Exposure settings; returns true when one changed.
+    fn resin_fields(&mut self, ui: &mut Ui) -> bool {
+        let r = &mut self.resin;
+        let mut changed = false;
+        Grid::new("resin-fields").num_columns(2).show(ui, |ui| {
+            changed |= number(ui, "Layer height", &mut r.layer_height, 0.01, 0.2, " mm");
+            changed |= number(ui, "Exposure", &mut r.exposure, 0.1, 60.0, " s");
+            changed |= number(ui, "Bottom exposure", &mut r.bottom_exposure, 0.1, 200.0, " s");
+            for (name, v) in [
+                ("Bottom layers", &mut r.bottom_layers),
+                ("Transition layers", &mut r.transition_layers),
+            ] {
+                let l = ui.label(name);
+                changed |= ui
+                    .add(DragValue::new(v).range(0..=100))
+                    .labelled_by(l.id)
+                    .changed();
+                ui.end_row();
+            }
+            for (name, m) in [("", &mut r.normal), ("Bottom ", &mut r.bottom)] {
+                for (stage, s) in m.lift.iter_mut().enumerate() {
+                    let n = stage + 1;
+                    let label = format!("{name}lift {n}");
+                    changed |= number(ui, &label, &mut s.distance_mm, 0.0, 20.0, " mm");
+                    let label = format!("{name}lift speed {n}");
+                    changed |= number(ui, &label, &mut s.speed_mm_s, 0.1, 20.0, " mm/s");
+                }
+                let label = format!("{name}rest after lift");
+                changed |= number(ui, &label, &mut m.rest_after_lift, 0.0, 30.0, " s");
+            }
+            let l = ui.label("Profile name");
+            ui.add(TextEdit::singleline(&mut r.name).desired_width(150.0))
+                .labelled_by(l.id);
+            ui.end_row();
+        });
+        if changed {
+            // Retract the same way back, or the plate would drift.
+            for m in [&mut r.normal, &mut r.bottom] {
+                m.retract[0].distance_mm = m.lift[1].distance_mm;
+                m.retract[1].distance_mm = m.lift[0].distance_mm;
+            }
+        }
+        if ui
+            .button("Save resin profile")
+            .on_hover_text("Keeps these values under the profile name")
+            .clicked()
+        {
+            self.notice = Some(match profile::save_resin(&self.resin) {
+                Ok(path) => Notice::Info(format!("Saved {}", path.display())),
+                Err(e) => Notice::Error(e.to_string()),
+            });
+            self.resins = profile::resins();
+        }
+        changed
+    }
+
+    fn slice_result(&mut self, ui: &mut Ui) {
+        let Some(s) = &self.sliced else { return };
+        heading(ui, "Result");
+        Grid::new("result").num_columns(2).show(ui, |ui| {
+            for (name, value) in [
+                ("Layers", s.len().to_string()),
+                ("Resin", format!("{:.1} ml", s.volume_ml)),
+                ("Print time", format!("about {}", duration(s.seconds))),
+                (
+                    "Sliced in",
+                    format!("{:.1} s", s.stats.duration.as_secs_f32()),
+                ),
+                ("Sliced on", s.stats.backend.description()),
+            ] {
+                ui.label(name);
+                ui.add(egui::Label::new(value).wrap());
+                ui.end_row();
+            }
+        });
+    }
+
+    fn export_step(&mut self, ui: &mut Ui, ctx: &Context) {
+        heading(ui, "Save the print file");
+        ui.label("File");
+        let edited = ui
+            .add(TextEdit::singleline(&mut self.export_path).desired_width(f32::INFINITY))
+            .changed();
+        if edited {
+            self.overwrite = false;
+        }
+        let exts: Vec<_> = self
+            .printer
+            .formats
+            .iter()
+            .map(|f| format!(".{}", f.extension()))
+            .collect();
+        ui.weak(format!("This printer reads {}", exts.join(" or ")));
+        if ui.button("Browse").clicked() {
+            self.save_dialog(ctx);
+        }
+        let path = PathBuf::from(self.export_path.trim());
+        let stl = path.with_extension("stl");
+        if path.is_file() || stl.is_file() {
+            ui.checkbox(&mut self.overwrite, "Replace the existing file");
+        }
+        if primary(ui, !self.export_path.trim().is_empty(), "Save print file").clicked() {
+            self.export(ctx, false);
+        }
+        if ui
+            .button("Save plate as STL")
+            .on_hover_text("Parts and supports as one mesh")
+            .clicked()
+        {
+            self.export(ctx, true);
+        }
+        self.slice_result(ui);
+        ui.add_space(6.0);
+        ui.colored_label(
+            WARN,
+            "No printer has been tested with these files yet. Watch the first layers of your \
+             first print.",
+        );
+    }
+
+    /// Problems in plain words, each with a button that shows it.
+    fn warnings(&mut self, ui: &mut Ui, ctx: &Context) {
+        enum Go {
+            Part(u32),
+            Spot(Vec3),
+            Layer(usize),
+        }
+        let mut list: Vec<(String, Option<Go>)> = Vec::new();
+        for item in self.project.on_plate(self.plate) {
+            let Some(info) = self.info_of(item.id) else {
+                continue;
+            };
+            let name = &item.name;
+            if self.is_outside(&info.bounds) {
+                list.push((
+                    format!("{name} is outside the build volume."),
+                    Some(Go::Part(item.id)),
+                ));
+            }
+            if item.mesh.triangle_count() > self.max_triangles {
+                list.push((
+                    format!("{name} is too detailed to show, but it can be sliced."),
+                    None,
+                ));
+            }
+            let Some(s) = item.supports.as_ref().filter(|_| self.draft.is_none()) else {
+                continue;
+            };
+            let r = &s.report;
+            if self.step >= Step::Support {
+                let mut add = |n: usize, one: &str, many: &str, at: Option<Vec3>| {
+                    let what = if n == 1 { one } else { many };
+                    if n > 0 {
+                        list.push((format!("{name}: {n} {what}."), at.map(Go::Spot)));
+                    }
+                };
+                add(
+                    r.islands.len(),
+                    "area starts in mid-air",
+                    "areas start in mid-air",
+                    r.islands.first().map(|i| i.pos),
+                );
+                add(
+                    r.unsupported_minima.len(),
+                    "low point has no support",
+                    "low points have no support",
+                    r.unsupported_minima.first().copied(),
+                );
+                add(
+                    r.unrouted.len(),
+                    "contact could not reach the plate",
+                    "contacts could not reach the plate",
+                    r.unrouted.first().map(|u| u.pos),
+                );
+                add(
+                    r.collisions.len(),
+                    "support touches the part",
+                    "supports touch the part",
+                    r.collisions.first().map(|c| c.a),
+                );
+                add(
+                    r.weak_layers.len(),
+                    "layer may tear off its supports",
+                    "layers may tear off their supports",
+                    None,
+                );
+            }
+        }
+        if let Some(s) = &self.sliced
+            && self.step >= Step::Slice
+            && let Some((_, first)) = s.islands.first()
+        {
+            let n = s.islands.len();
+            list.push((
+                format!(
+                    "{n} {} in mid-air, first at layer {}.",
+                    if n == 1 { "area starts" } else { "areas start" },
+                    first.layer + 1
+                ),
+                Some(Go::Layer(first.layer as usize)),
+            ));
+        }
+        let _ = ctx;
+        if list.is_empty() {
+            return;
+        }
+        ui.add_space(8.0);
+        heading(ui, "Check these");
+        let mut go = None;
+        for (text, target) in list {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(t) = target
+                    && ui.button("Show").clicked()
+                {
+                    go = Some(t);
+                }
+                ui.colored_label(WARN, text);
+            });
+        }
+        match go {
+            Some(Go::Part(id)) => {
+                if self.draft.is_none() {
+                    self.selected = Some(id);
+                }
+                self.focus_selected();
+            }
+            Some(Go::Spot(p)) => {
+                self.camera.focus(p, 12.0);
+                // Problems hang under the part: look up at them.
+                self.camera.pitch = -0.25;
+            }
+            Some(Go::Layer(n)) => self.show_layer_problem(n),
+            None => {}
+        }
+    }
+
+    fn show_layer_problem(&mut self, n: usize) {
+        self.layer = n;
+        if let Some(s) = &self.sliced
+            && let Some((_, i)) = s.islands.iter().find(|(_, i)| i.layer as usize == n)
+        {
+            self.layer_view = layer::View {
+                center: [i.pos.x, i.pos.y],
+                scale: 0.04,
+            };
+            self.camera.focus(i.pos, 20.0);
+        }
+    }
+
+    pub fn main_area(&mut self, ui: &mut Ui) {
+        if self.sliced.is_some() && self.step >= Step::Slice {
+            egui::Panel::right("layer")
+                .resizable(true)
+                .default_size(ui.available_width() * 0.55)
+                .min_size(320.0)
+                .show(ui, |ui| self.layer_panel(ui));
+        }
+        self.view3d(ui);
+        if self.project.items.is_empty() && self.job.is_none() {
+            let at = ui.max_rect().center_top() + egui::vec2(0.0, 40.0);
+            ui.painter().text(
+                at,
+                egui::Align2::CENTER_TOP,
+                "Drop an STL, OBJ or 3MF file here",
+                egui::FontId::proportional(19.0),
+                Color32::from_gray(190),
+            );
+        }
+    }
+
+    fn layer_panel(&mut self, ui: &mut Ui) {
+        let Some(s) = self.sliced.clone() else { return };
+        let last = s.len() - 1;
+        self.layer = self.layer.min(last);
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Layer");
+            let mut shown = self.layer + 1;
+            if ui.button("-").on_hover_text("Down").clicked() {
+                shown = shown.saturating_sub(1).max(1);
+            }
+            ui.spacing_mut().slider_width = (ui.available_width() - 190.0).max(60.0);
+            ui.add(Slider::new(&mut shown, 1..=last + 1));
+            if ui.button("+").on_hover_text("Up").clicked() {
+                shown = (shown + 1).min(last + 1);
+            }
+            self.layer = shown - 1;
+            ui.weak(format!(
+                "{:.2} mm",
+                shown as f32 * s.resin.layer_height
+            ));
+        });
+        ui.horizontal(|ui| {
+            if s.islands.is_empty() {
+                ui.label("No unsupported areas found.");
+            } else {
+                let here = self.layer as u32;
+                let before = s.islands.iter().rev().find(|(_, i)| i.layer < here);
+                let after = s.islands.iter().find(|(_, i)| i.layer > here);
+                let on = s.islands.iter().filter(|(_, i)| i.layer == here).count();
+                ui.colored_label(
+                    WARN,
+                    format!("{} in mid-air, {on} on this layer", s.islands.len()),
+                );
+                let mut to = None;
+                if ui
+                    .add_enabled(before.is_some(), Button::new("Previous"))
+                    .clicked()
+                {
+                    to = before;
+                }
+                if ui.add_enabled(after.is_some(), Button::new("Next")).clicked() {
+                    to = after;
+                }
+                if let Some((_, i)) = to {
+                    self.show_layer_problem(i.layer as usize);
+                }
+            }
+            if ui.button("Whole plate").clicked() {
+                self.layer_view.scale = 0.0;
+            }
+        });
+
+        let (rect, response) =
+            ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        if rect.width() < 8.0 || rect.height() < 8.0 {
+            return;
+        }
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Image, true, "Layer preview")
+        });
+        let ppp = ui.ctx().pixels_per_point();
+        let size = [
+            ((rect.width() * ppp) as usize).clamp(8, 4096),
+            ((rect.height() * ppp) as usize).clamp(8, 4096),
+        ];
+        let [vx, vy, _] = s.printer.volume_mm;
+        let whole = (vx / size[0] as f32).max(vy / size[1] as f32) * 1.04;
+        let view = &mut self.layer_view;
+        if view.scale <= 0.0 {
+            *view = layer::View {
+                center: [0.0; 2],
+                scale: whole,
+            };
+        }
+        if response.dragged() {
+            let d = response.drag_delta() * ppp * view.scale;
+            view.center[0] -= d.x;
+            view.center[1] += d.y;
+        }
+        if let Some(at) = response.hover_pos() {
+            let zoom = ui.input(|i| (i.smooth_scroll_delta().y * 0.004).exp() * i.zoom_delta());
+            if zoom != 1.0 {
+                let scale = (view.scale / zoom).clamp(0.001, whole * 1.5);
+                // Keep the point under the pointer in place.
+                let off = (at - rect.center()) * ppp;
+                view.center[0] += off.x * (view.scale - scale);
+                view.center[1] -= off.y * (view.scale - scale);
+                view.scale = scale;
+            }
+        }
+        let view = *view;
+        let fresh = matches!(&self.layer_texture,
+            Some((_, l, v, z)) if *l == self.layer && *v == view && *z == size);
+        if !fresh {
+            let image = layer::render(&s, self.layer, view, size);
+            let texture = ui
+                .ctx()
+                .load_texture("layer", image, egui::TextureOptions::NEAREST);
+            self.layer_texture = Some((texture, self.layer, view, size));
+        }
+        if let Some((texture, ..)) = &self.layer_texture {
+            let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+            ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+        }
+        let painter = ui.painter_at(rect);
+        let to_screen = |p: Vec3| {
+            rect.center()
+                + egui::vec2(p.x - view.center[0], view.center[1] - p.y) / (view.scale * ppp)
+        };
+        for (_, i) in s.islands.iter().filter(|(_, i)| i.layer as usize == self.layer) {
+            let r = (i.area_mm2.sqrt() / (view.scale * ppp)).max(10.0);
+            painter.circle_stroke(to_screen(i.pos), r, Stroke::new(2.0, BAD));
+        }
+        let px = SliceGrid::from_printer(&s.printer).pitch_x;
+        painter.text(
+            rect.left_bottom() + egui::vec2(10.0, -8.0),
+            egui::Align2::LEFT_BOTTOM,
+            format!(
+                "Seen from above. Printer pixel {:.0} µm. Drag to pan, wheel to zoom.",
+                px * 1000.0
+            ),
+            egui::FontId::proportional(13.0),
+            Color32::from_gray(170),
+        );
+    }
+
+    pub fn help(&mut self, ctx: &Context) {
+        if !self.show_help {
+            return;
+        }
+        let modal = egui::Modal::new(egui::Id::unique("help")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.heading("Keyboard and mouse");
+            Grid::new("keys").num_columns(2).striped(true).show(ui, |ui| {
+                for (key, what) in [
+                    ("Ctrl+O", "Open models"),
+                    ("Ctrl+1 to Ctrl+5", "Go to a step"),
+                    ("Ctrl+Z, Ctrl+Shift+Z", "Undo, redo"),
+                    ("Ctrl+D, Delete", "Duplicate, remove the part"),
+                    ("M, R, S", "Move, rotate, scale (Prepare)"),
+                    ("Shift while rotating", "15° steps"),
+                    ("Delete", "Remove selected contacts (Support)"),
+                    ("Up, Down, Page Up, Page Down", "Change layer (Slice)"),
+                    ("F, Home", "Focus the part, reset the view"),
+                    ("Tab, Space", "Walk through the controls, press one"),
+                    ("Esc", "Cancel the running task"),
+                    ("Right drag, middle drag, wheel", "Turn, pan, zoom"),
+                ] {
+                    ui.label(RichText::new(key).strong());
+                    ui.label(what);
+                    ui.end_row();
+                }
+            });
+            ui.button("Close").clicked()
+        });
+        if modal.inner || modal.should_close() {
+            self.show_help = false;
+        }
+    }
+}

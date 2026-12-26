@@ -1,0 +1,788 @@
+//! Application state, background jobs and shortcuts.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
+use eframe::egui::{self, Color32, Context, Key, KeyboardShortcut, Modifiers, TextureHandle};
+use sslicer_core::mesh::Aabb;
+use sslicer_core::prep::history::History;
+use sslicer_core::prep::hollow::HollowOptions;
+use sslicer_core::prep::orient::Orientation;
+use sslicer_core::prep::split::SplitPlan;
+use sslicer_core::project::{Item, Project, Sliced};
+use sslicer_core::support::{Preset, SupportParams, SupportSet};
+use sslicer_core::{Device, JobCtx, Mesh, Printer, Resin, SliceOptions, profile};
+
+use crate::camera::Camera;
+use crate::layer;
+
+pub const ACCENT: Color32 = Color32::from_rgb(46, 160, 150);
+pub const WARN: Color32 = Color32::from_rgb(236, 170, 70);
+pub const BAD: Color32 = Color32::from_rgb(240, 104, 92);
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd)]
+pub enum Step {
+    Import,
+    Prepare,
+    Support,
+    Slice,
+    Export,
+}
+
+pub const STEPS: [(Step, &str); 5] = [
+    (Step::Import, "Import"),
+    (Step::Prepare, "Prepare"),
+    (Step::Support, "Support"),
+    (Step::Slice, "Slice"),
+    (Step::Export, "Export"),
+];
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Tool {
+    Move,
+    Rotate,
+    Scale,
+    /// Click the surface to cut a drain hole.
+    Drain,
+}
+
+/// Support anchors being edited; applied as one step.
+pub struct Draft {
+    pub part: u32,
+    pub set: SupportSet,
+    pub history: History<SupportSet>,
+}
+
+/// Runs on the UI thread with the job's result.
+type Done = Box<dyn FnOnce(&mut App) + Send>;
+
+pub struct Job {
+    pub label: String,
+    ctx: JobCtx,
+    /// Fraction as f32 bits; NaN while unknown.
+    progress: Arc<AtomicU32>,
+    result: mpsc::Receiver<Result<Done, String>>,
+}
+
+impl Job {
+    pub fn progress(&self) -> Option<f32> {
+        let f = f32::from_bits(self.progress.load(Ordering::Relaxed));
+        (!f.is_nan()).then_some(f)
+    }
+}
+
+pub enum Notice {
+    Info(String),
+    Error(String),
+}
+
+/// Per-part numbers that are too slow to compute every frame.
+pub struct Info {
+    pub id: u32,
+    pub bounds: Aabb,
+    pub volume_ml: f32,
+}
+
+pub struct App {
+    pub step: Step,
+    pub project: Project,
+    history: History<Project>,
+    pub info: Vec<Info>,
+    pub selected: Option<u32>,
+    pub plate: usize,
+
+    pub printers: Vec<Printer>,
+    pub resins: Vec<Resin>,
+    pub printer: Printer,
+    pub resin: Resin,
+
+    pub tool: Tool,
+    pub rotate_by: [f32; 3],
+    pub scale_percent: [f32; 3],
+    pub scale_linked: bool,
+    pub hollow: HollowOptions,
+    pub pegs: bool,
+    pub orientations: Option<(u32, Vec<Orientation>)>,
+    pub plan: Option<(u32, SplitPlan, Vec<Arc<Mesh>>)>,
+
+    pub preset: Preset,
+    pub params: SupportParams,
+    pub draft: Option<Draft>,
+    pub anchors: BTreeSet<u32>,
+
+    pub options: SliceOptions,
+    pub sliced: Option<Arc<Sliced>>,
+    pub layer: usize,
+    pub layer_view: layer::View,
+    pub layer_texture: Option<(TextureHandle, usize, layer::View, [usize; 2])>,
+
+    pub import_path: String,
+    pub export_path: String,
+    pub overwrite: bool,
+
+    pub job: Option<Job>,
+    /// Files waiting for the current import to finish.
+    queue: Vec<PathBuf>,
+    pub notice: Option<Notice>,
+    pub show_help: bool,
+    pub camera: Camera,
+    pub drag: Option<crate::viewport::Drag>,
+    pub markers: crate::viewport::MarkerCache,
+    /// Biggest mesh the graphics device can show.
+    pub max_triangles: usize,
+}
+
+impl App {
+    pub fn new(ctx: &Context) -> Self {
+        style(ctx);
+        let printers = profile::printers();
+        let resins = profile::resins();
+        let find = |id| printers.iter().find(|p: &&Printer| p.id == id);
+        let printer = find("elegoo-mars-5-ultra")
+            .unwrap_or(&printers[0])
+            .clone();
+        let resin = resins
+            .iter()
+            .find(|r| r.name.starts_with("Standard"))
+            .unwrap_or(&resins[0])
+            .clone();
+        App {
+            step: Step::Import,
+            project: Project::default(),
+            history: History::new(),
+            info: Vec::new(),
+            selected: None,
+            plate: 0,
+            camera: Camera::for_volume(printer.volume_mm),
+            params: SupportParams::default().with_film(printer.film),
+            layer_view: layer::View {
+                center: [0.0; 2],
+                scale: 0.0,
+            },
+            printers,
+            resins,
+            printer,
+            resin,
+            tool: Tool::Move,
+            rotate_by: [0.0; 3],
+            scale_percent: [100.0; 3],
+            scale_linked: true,
+            hollow: HollowOptions::default(),
+            pegs: false,
+            orientations: None,
+            plan: None,
+            preset: Preset::Medium,
+            draft: None,
+            anchors: BTreeSet::new(),
+            options: SliceOptions {
+                device: Device::Auto,
+                antialias: 4,
+            },
+            sliced: None,
+            layer: 0,
+            layer_texture: None,
+            import_path: String::new(),
+            export_path: String::new(),
+            overwrite: false,
+            job: None,
+            queue: Vec::new(),
+            notice: None,
+            show_help: false,
+            drag: None,
+            markers: Default::default(),
+            max_triangles: usize::MAX,
+        }
+    }
+
+    // --- document ---------------------------------------------------------
+
+    pub fn item(&self) -> Option<&Item> {
+        self.selected.and_then(|id| self.project.get(id).ok())
+    }
+
+    pub fn info_of(&self, id: u32) -> Option<&Info> {
+        self.info.iter().find(|i| i.id == id)
+    }
+
+    pub fn is_outside(&self, bounds: &Aabb) -> bool {
+        let [x, y, z] = self.printer.volume_mm;
+        let e = 2e-3;
+        bounds.min.x < -x / 2.0 - e
+            || bounds.max.x > x / 2.0 + e
+            || bounds.min.y < -y / 2.0 - e
+            || bounds.max.y > y / 2.0 + e
+            || bounds.max.z > z + e
+    }
+
+    /// Makes `project` current, as one undo step.
+    pub fn commit(&mut self, project: Project) {
+        self.history.record(&self.project);
+        self.project = project;
+        self.changed();
+    }
+
+    /// A quick edit on the UI thread.
+    pub fn edit<T>(&mut self, f: impl FnOnce(&mut Project) -> sslicer_core::Result<T>) -> Option<T> {
+        let mut project = self.project.clone();
+        match f(&mut project) {
+            Ok(v) => {
+                self.commit(project);
+                Some(v)
+            }
+            Err(e) => {
+                self.notice = Some(Notice::Error(sentence(&e.to_string())));
+                None
+            }
+        }
+    }
+
+    /// Drops everything derived from the old project.
+    fn changed(&mut self) {
+        self.info = self
+            .project
+            .items
+            .iter()
+            .map(|i| Info {
+                id: i.id,
+                bounds: i.bounds(),
+                volume_ml: (sslicer_core::prep::volume(&i.mesh) / 1000.0) as f32,
+            })
+            .collect();
+        self.plate = self.plate.min(self.project.plates() - 1);
+        if self.item().is_none() {
+            let first = self.project.on_plate(self.plate).next();
+            self.selected = first.map(|i| i.id);
+        }
+        self.draft = None;
+        self.anchors.clear();
+        self.plan = None;
+        self.orientations = None;
+        self.drag = None;
+        self.clear_slices();
+    }
+
+    pub fn clear_slices(&mut self) {
+        self.sliced = None;
+        self.layer_texture = None;
+        if self.step == Step::Export {
+            self.step = Step::Slice;
+        }
+    }
+
+    pub fn undo(&mut self) {
+        if self.job.is_some() {
+            return;
+        }
+        if let Some(d) = &mut self.draft {
+            if !d.history.undo(&mut d.set) {
+                self.draft = None;
+            }
+            self.anchors.clear();
+        } else if self.history.undo(&mut self.project) {
+            self.changed();
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if self.job.is_some() {
+            return;
+        }
+        if let Some(d) = &mut self.draft {
+            d.history.redo(&mut d.set);
+            self.anchors.clear();
+        } else if self.history.redo(&mut self.project) {
+            self.changed();
+        }
+    }
+
+    /// Edits the support anchors of the selected part without rebuilding yet.
+    pub fn edit_anchors(&mut self, f: impl FnOnce(&mut SupportSet)) {
+        let Some(item) = self.item() else { return };
+        let Some(supports) = &item.supports else {
+            return;
+        };
+        let part = item.id;
+        let set = supports.set.clone();
+        let d = self
+            .draft
+            .get_or_insert_with(|| Draft {
+                part,
+                set,
+                history: History::new(),
+            });
+        d.history.record(&d.set);
+        f(&mut d.set);
+    }
+
+    pub fn delete_anchors(&mut self) {
+        let ids = std::mem::take(&mut self.anchors);
+        self.edit_anchors(|set| {
+            for id in ids {
+                set.delete(id);
+            }
+        });
+    }
+
+    // --- jobs -------------------------------------------------------------
+
+    /// Runs `work` in a thread; its closure is applied on the UI thread.
+    pub fn spawn(
+        &mut self,
+        ui: &Context,
+        label: impl Into<String>,
+        work: impl FnOnce(&JobCtx) -> sslicer_core::Result<Done> + Send + 'static,
+    ) {
+        if self.job.is_some() {
+            return;
+        }
+        let progress = Arc::new(AtomicU32::new(f32::NAN.to_bits()));
+        let shared = progress.clone();
+        let ctx = JobCtx::new()
+            .with_progress(move |f| shared.store(f.to_bits(), Ordering::Relaxed));
+        let (tx, result) = mpsc::channel();
+        let (job, ui) = (ctx.clone(), ui.clone());
+        std::thread::spawn(move || {
+            // If `work` panics, `tx` is dropped and the UI reports it.
+            let _ = tx.send(work(&job).map_err(|e| e.to_string()));
+            ui.request_repaint();
+        });
+        self.notice = None;
+        self.job = Some(Job {
+            label: label.into(),
+            ctx,
+            progress,
+            result,
+        });
+    }
+
+    /// Runs a slow edit on a copy of the project; it becomes one undo step.
+    pub fn spawn_edit<T: Send + 'static>(
+        &mut self,
+        ui: &Context,
+        label: impl Into<String>,
+        work: impl FnOnce(&mut Project) -> sslicer_core::Result<T> + Send + 'static,
+        then: impl FnOnce(&mut App, T) + Send + 'static,
+    ) {
+        let mut project = self.project.clone();
+        self.spawn(ui, label, move |_| {
+            let v = work(&mut project)?;
+            Ok(Box::new(move |app: &mut App| {
+                app.commit(project);
+                then(app, v);
+            }))
+        });
+    }
+
+    /// Slicing stops at the next layer. Other work cannot be interrupted: it runs
+    /// out in the background and its result is dropped.
+    pub fn cancel(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.ctx.cancel();
+            self.queue.clear();
+            self.notice = Some(Notice::Info(format!("Cancelled: {}.", job.label)));
+        }
+    }
+
+    fn poll(&mut self, ui: &Context) {
+        let Some(job) = &self.job else { return };
+        let result = match job.result.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) => {
+                ui.request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("this step crashed. Nothing was changed; see the terminal for details".into())
+            }
+        };
+        self.job = None;
+        match result {
+            Ok(done) => done(self),
+            Err(e) => {
+                self.queue.clear();
+                self.notice = Some(Notice::Error(sentence(&e)));
+            }
+        }
+    }
+
+    pub fn import(&mut self, ui: &Context, files: Vec<PathBuf>) {
+        self.queue.extend(files);
+        self.next_import(ui);
+    }
+
+    fn next_import(&mut self, ui: &Context) {
+        if self.job.is_some() || self.queue.is_empty() {
+            return;
+        }
+        let path = self.queue.remove(0);
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let (label, plate) = (format!("Opening {name}"), self.plate);
+        self.spawn_edit(
+            ui,
+            label,
+            move |p| p.import(&path, plate),
+            |app, ids| {
+                app.selected = ids.first().copied();
+                app.step = app.step.max_import();
+                let broken = app.project.items.iter().any(|i| i.defects != (0, 0));
+                if broken {
+                    app.notice = Some(Notice::Info(
+                        "The surface has gaps or loose edges. Use Repair in the Prepare step."
+                            .into(),
+                    ));
+                }
+            },
+        );
+    }
+
+    pub fn open_dialog(&mut self, ui: &Context) {
+        // The dialog blocks its own thread, not the window.
+        self.spawn(ui, "Choosing files", |_| {
+            let files = rfd::FileDialog::new()
+                .add_filter("3D models", &["stl", "obj", "3mf", "STL", "OBJ", "3MF"])
+                .pick_files()
+                .unwrap_or_default();
+            Ok(Box::new(move |app: &mut App| app.queue.extend(files)))
+        });
+    }
+
+    pub fn set_printer(&mut self, printer: Printer) {
+        self.params = self.params.clone().with_film(printer.film);
+        self.camera = Camera::for_volume(printer.volume_mm);
+        self.layer_view.scale = 0.0;
+        if let Some(f) = printer.formats.first() {
+            let p = std::path::Path::new(&self.export_path);
+            if !self.export_path.is_empty() {
+                self.export_path = p.with_extension(f.extension()).display().to_string();
+            }
+        }
+        self.printer = printer;
+        self.plan = None;
+        self.clear_slices();
+    }
+
+    pub fn generate_supports(&mut self, ui: &Context, all: bool) {
+        let mut params = self.params.clone();
+        params.layer_height_mm = self.resin.layer_height;
+        let ids: Vec<u32> = if all {
+            self.project.on_plate(self.plate).map(|i| i.id).collect()
+        } else {
+            self.selected.into_iter().collect()
+        };
+        self.spawn_edit(
+            ui,
+            "Generating supports",
+            move |p| {
+                ids.iter()
+                    .try_for_each(|&id| p.generate_supports(id, params.clone()))
+            },
+            |_, ()| {},
+        );
+    }
+
+    /// Rebuilds supports after manual edits.
+    pub fn apply_draft(&mut self, ui: &Context) {
+        if self.job.is_some() {
+            return;
+        }
+        let Some(d) = &self.draft else { return };
+        let (part, set) = (d.part, d.set.clone());
+        self.spawn_edit(
+            ui,
+            "Applying support edits",
+            move |p| p.set_supports(part, set),
+            |_, ()| {},
+        );
+    }
+
+    pub fn slice(&mut self, ui: &Context) {
+        let (project, plate) = (self.project.clone(), self.plate);
+        let (printer, resin) = (self.printer.clone(), self.resin.clone());
+        let opts = self.options.clone();
+        self.spawn(ui, "Slicing", move |job| {
+            let sliced = project.slice(plate, &printer, &resin, &opts, job)?;
+            Ok(Box::new(move |app: &mut App| {
+                app.layer = sliced
+                    .islands
+                    .first()
+                    .map_or(sliced.len() / 2, |(_, i)| i.layer as usize)
+                    .min(sliced.len() - 1);
+                app.sliced = Some(Arc::new(sliced));
+                app.layer_texture = None;
+                app.layer_view.scale = 0.0;
+                app.suggest_export_path();
+            }))
+        });
+    }
+
+    fn suggest_export_path(&mut self) {
+        let Some(format) = self.printer.formats.first() else {
+            return;
+        };
+        let Some(item) = self.project.on_plate(self.plate).next() else {
+            return;
+        };
+        let stem = std::path::Path::new(&item.name)
+            .file_stem()
+            .map_or("print".into(), |s| s.to_string_lossy().replace(['/', '\\'], "-"));
+        let plate = if self.project.plates() > 1 {
+            format!("-plate{}", self.plate + 1)
+        } else {
+            String::new()
+        };
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .unwrap_or_default();
+        let old = std::path::Path::new(&self.export_path);
+        let dir = old
+            .parent()
+            .filter(|p| p.is_dir())
+            .map_or(PathBuf::from(home), Into::into);
+        self.export_path = dir
+            .join(format!("{stem}{plate}.{}", format.extension()))
+            .display()
+            .to_string();
+    }
+
+    /// Opens a save dialog for the export path.
+    pub fn save_dialog(&mut self, ui: &Context) {
+        let path = PathBuf::from(&self.export_path);
+        self.spawn(ui, "Choosing a file name", move |_| {
+            let mut dialog = rfd::FileDialog::new();
+            if let Some(name) = path.file_name() {
+                dialog = dialog.set_file_name(name.to_string_lossy());
+            }
+            if let Some(dir) = path.parent().filter(|d| d.is_dir()) {
+                dialog = dialog.set_directory(dir);
+            }
+            let picked = dialog.save_file();
+            Ok(Box::new(move |app: &mut App| {
+                if let Some(p) = picked {
+                    app.export_path = p.display().to_string();
+                    // The dialog has already asked about replacing the file.
+                    app.overwrite = p.exists();
+                }
+            }))
+        });
+    }
+
+    pub fn export(&mut self, ui: &Context, stl: bool) {
+        let mut path = PathBuf::from(self.export_path.trim());
+        let overwrite = std::mem::take(&mut self.overwrite);
+        let done = |path: PathBuf| -> Done {
+            Box::new(move |app: &mut App| {
+                app.notice = Some(Notice::Info(format!("Saved {}", path.display())));
+            })
+        };
+        if stl {
+            path.set_extension("stl");
+            let (project, plate) = (self.project.clone(), self.plate);
+            self.spawn(ui, "Writing STL", move |_| {
+                project.export_stl(plate, &path, overwrite)?;
+                Ok(done(path))
+            });
+        } else if let Some(sliced) = self.sliced.clone() {
+            self.spawn(ui, "Writing print file", move |job| {
+                sliced.export(&path, overwrite, job)?;
+                Ok(done(path))
+            });
+        }
+    }
+
+    pub fn go_to(&mut self, ui: &Context, step: Step) {
+        if self.draft.is_some() && step != Step::Support {
+            self.apply_draft(ui);
+        }
+        self.step = step;
+        self.plan = None;
+        if self.tool == Tool::Drain {
+            self.tool = Tool::Move;
+        }
+    }
+
+    pub fn can_open(&self, step: Step) -> bool {
+        match step {
+            Step::Import => true,
+            Step::Export => self.sliced.is_some(),
+            _ => !self.project.items.is_empty(),
+        }
+    }
+
+    pub fn show_plate(&mut self, plate: usize) {
+        if plate != self.plate {
+            self.plate = plate;
+            self.selected = self.project.on_plate(plate).next().map(|i| i.id);
+            self.draft = None;
+            self.anchors.clear();
+            self.plan = None;
+            self.clear_slices();
+        }
+    }
+
+    pub fn focus_selected(&mut self) {
+        if let Some(i) = self.selected.and_then(|id| self.info_of(id)) {
+            let (c, s) = (i.bounds.center(), i.bounds.size().length());
+            self.camera.focus(c, s);
+        } else {
+            self.camera = Camera::for_volume(self.printer.volume_mm);
+        }
+    }
+
+    fn shortcuts(&mut self, ui: &Context) {
+        let pressed = |m: Modifiers, k: Key| {
+            ui.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)))
+        };
+        if pressed(Modifiers::NONE, Key::F1) {
+            self.show_help = !self.show_help;
+        }
+        if ui.egui_wants_keyboard_input() {
+            return; // Typing in a field.
+        }
+        let ctrl = Modifiers::COMMAND;
+        if pressed(ctrl | Modifiers::SHIFT, Key::Z) || pressed(ctrl, Key::Y) {
+            self.redo();
+        }
+        if pressed(ctrl, Key::Z) {
+            self.undo();
+        }
+        for (key, (step, _)) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5]
+            .into_iter()
+            .zip(STEPS)
+        {
+            if pressed(ctrl, key) && self.can_open(step) {
+                self.go_to(ui, step);
+            }
+        }
+        if pressed(Modifiers::NONE, Key::F) {
+            self.focus_selected();
+        }
+        if pressed(Modifiers::NONE, Key::Home) {
+            self.camera = Camera::for_volume(self.printer.volume_mm);
+        }
+        if pressed(Modifiers::NONE, Key::Escape) {
+            if self.job.is_some() {
+                self.cancel();
+            } else if self.tool == Tool::Drain {
+                self.tool = Tool::Move;
+            } else {
+                self.anchors.clear();
+                self.notice = None;
+            }
+        }
+        if let Some(s) = &self.sliced {
+            let last = s.len() - 1;
+            for (key, by) in [
+                (Key::ArrowUp, 1),
+                (Key::ArrowDown, -1),
+                (Key::PageUp, 10),
+                (Key::PageDown, -10),
+            ] {
+                if self.step >= Step::Slice && ui.memory(|m| m.focused().is_none()) {
+                    while pressed(Modifiers::NONE, key) {
+                        self.layer = self.layer.saturating_add_signed(by).min(last);
+                    }
+                }
+            }
+        }
+        if self.job.is_some() {
+            return;
+        }
+        if pressed(ctrl, Key::O) {
+            self.open_dialog(ui);
+        }
+        if self.step == Step::Prepare {
+            for (key, tool) in [
+                (Key::M, Tool::Move),
+                (Key::R, Tool::Rotate),
+                (Key::S, Tool::Scale),
+            ] {
+                if pressed(Modifiers::NONE, key) {
+                    self.tool = tool;
+                }
+            }
+        }
+        if pressed(Modifiers::NONE, Key::Delete) {
+            if self.step == Step::Support {
+                if !self.anchors.is_empty() {
+                    self.delete_anchors();
+                }
+            } else if let Some(id) = self.selected {
+                self.edit(|p| p.remove(id));
+            }
+        }
+        if pressed(ctrl, Key::D)
+            && let Some(id) = self.selected
+        {
+            self.selected = self.edit(|p| p.duplicate(id)).or(self.selected);
+        }
+    }
+
+    /// The whole window. Separate from `eframe::App` so tests can run it.
+    pub fn show(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        self.poll(&ctx);
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        self.queue.extend(dropped);
+        self.next_import(&ctx);
+        self.shortcuts(&ctx);
+        self.top_bar(ui);
+        self.status_bar(ui);
+        self.side_panel(ui);
+        egui::CentralPanel::no_frame().show(ui, |ui| self.main_area(ui));
+        self.help(&ctx);
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.show(ui);
+    }
+}
+
+impl Step {
+    /// After an import, move on from the first step but do not jump back.
+    fn max_import(self) -> Step {
+        if self == Step::Import {
+            Step::Prepare
+        } else {
+            self
+        }
+    }
+}
+
+/// Core errors start in lower case; make them read as a sentence.
+fn sentence(e: &str) -> String {
+    let mut chars = e.chars();
+    let first: String = chars.next().into_iter().flat_map(char::to_uppercase).collect();
+    let dot = if e.ends_with(['.', '!', '?']) { "" } else { "." };
+    format!("{first}{}{dot}", chars.as_str())
+}
+
+fn style(ctx: &Context) {
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.all_styles_mut(|s| {
+        s.spacing.item_spacing = egui::vec2(8.0, 7.0);
+        s.spacing.button_padding = egui::vec2(10.0, 5.0);
+        s.spacing.interact_size.y = 26.0;
+        s.spacing.slider_width = 150.0;
+        for font in s.text_styles.values_mut() {
+            font.size *= 1.08;
+        }
+        let v = &mut s.visuals;
+        v.selection.bg_fill = Color32::from_rgb(24, 104, 98);
+        v.selection.stroke.color = Color32::WHITE;
+        v.hyperlink_color = ACCENT;
+        v.override_text_color = Some(Color32::from_gray(224));
+        v.weak_text_color = Some(Color32::from_gray(165));
+        v.slider_trailing_fill = true;
+    });
+}

@@ -122,7 +122,7 @@ impl Raster {
         let mut prev = vec![0u32; size];
         let ks: Vec<u32> = (0..count).collect();
         for chunk in ks.chunks(32) {
-            let masks: Vec<Vec<u8>> = chunk
+            let layers: Vec<LayerComps> = chunk
                 .par_iter()
                 .map(|&k| {
                     let mut grey = vec![0u8; size];
@@ -130,49 +130,87 @@ impl Raster {
                     if !segs.is_empty() {
                         rasterize_layer(&segs, &self.grid, 1, &mut grey);
                     }
-                    grey
+                    self.label(k, &grey)
                 })
                 .collect();
-            for (&k, mask) in chunk.iter().zip(&masks) {
-                let layer = self.label(k, mask, &prev);
+            for mut layer in layers {
+                for comp in &mut layer.comps {
+                    for &c in &comp.cells {
+                        let p = prev[c as usize];
+                        if p != 0 && comp.below.last() != Some(&p) {
+                            comp.below.push(p);
+                        }
+                    }
+                    comp.below.sort_unstable();
+                    comp.below.dedup();
+                }
                 f(&layer);
                 prev = layer.labels;
             }
         }
     }
 
-    fn label(&self, k: u32, mask: &[u8], prev: &[u32]) -> LayerComps {
+    /// 8-connected components, numbered in scan order; `below` is left empty.
+    fn label(&self, k: u32, mask: &[u8]) -> LayerComps {
+        fn root(set: &mut [usize], mut i: usize) -> usize {
+            while set[i] != i {
+                set[i] = set[set[i]];
+                i = set[i];
+            }
+            i
+        }
+        let width = self.grid.width as usize;
+        // Filled runs `start..end` (cell indices), joined when they touch the row above.
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut set: Vec<usize> = Vec::new();
+        let (mut above, mut row_start) = (0, 0);
+        for (y, row) in mask.chunks(width).enumerate() {
+            let mut x = 0;
+            while x < width {
+                if row[x] == 0 {
+                    x += 1;
+                    continue;
+                }
+                let from = x;
+                while x < width && row[x] != 0 {
+                    x += 1;
+                }
+                let (start, end) = (y * width + from, y * width + x);
+                let id = runs.len();
+                runs.push((start, end));
+                set.push(id);
+                // Skip runs above that end before this one, diagonals included.
+                while above < row_start && runs[above].1 + width < start {
+                    above += 1;
+                }
+                let mut a = above;
+                while a < row_start && runs[a].0 + width <= end {
+                    let (p, q) = (root(&mut set, a), root(&mut set, id));
+                    // The lowest index wins, which keeps scan order.
+                    set[p.max(q)] = p.min(q);
+                    a += 1;
+                }
+            }
+            above = row_start;
+            row_start = runs.len();
+        }
         let mut labels = vec![0u32; mask.len()];
-        let mut comps = Vec::new();
-        let mut stack = Vec::new();
-        for start in 0..mask.len() {
-            if mask[start] == 0 || labels[start] != 0 {
-                continue;
+        let mut comps: Vec<Comp> = Vec::new();
+        let mut id_of = vec![0u32; runs.len()];
+        for (i, &(start, end)) in runs.iter().enumerate() {
+            let r = root(&mut set, i);
+            if r == i {
+                comps.push(Comp {
+                    cells: Vec::new(),
+                    below: Vec::new(),
+                });
+                id_of[i] = comps.len() as u32;
             }
-            let id = comps.len() as u32 + 1;
-            let mut comp = Comp {
-                cells: Vec::new(),
-                below: Vec::new(),
-            };
-            labels[start] = id;
-            stack.push(start as u32);
-            while let Some(c) = stack.pop() {
-                comp.cells.push(c);
-                let p = prev[c as usize];
-                if p != 0 && comp.below.last() != Some(&p) {
-                    comp.below.push(p);
-                }
-                for n in self.around(c, 1) {
-                    if mask[n as usize] != 0 && labels[n as usize] == 0 {
-                        labels[n as usize] = id;
-                        stack.push(n);
-                    }
-                }
-            }
-            comp.cells.sort_unstable();
-            comp.below.sort_unstable();
-            comp.below.dedup();
-            comps.push(comp);
+            let id = id_of[r];
+            labels[start..end].fill(id);
+            comps[id as usize - 1]
+                .cells
+                .extend(start as u32..end as u32);
         }
         LayerComps { k, labels, comps }
     }
