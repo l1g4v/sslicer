@@ -681,6 +681,7 @@ impl App {
                 }
                 if ui.button("Close without saving").clicked() {
                     (self.ask_quit, self.unsaved, self.draft) = (false, false, None);
+                    self.saved_settings = self.settings();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 if ui.button("Keep working").clicked() {
@@ -1415,6 +1416,14 @@ pub(crate) mod tests {
         h.run_steps(3); // The dialog measures itself first.
         click(&mut h, "Keep working");
         assert!(!h.state().ask_quit && h.state().unsaved);
+
+        // Discarding also covers changed settings, which `unsaved` does not track.
+        h.state_mut().hollow.min_cavity_mm3 += 1.0;
+        assert!(ask_close(&mut h));
+        h.run_steps(3);
+        h.get_by_label("Close without saving").click();
+        h.run_steps(1);
+        assert!(!ask_close(&mut h));
 
         // Changing the model makes the slice invalid.
         click(&mut h, "Undo");
