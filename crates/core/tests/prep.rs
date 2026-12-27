@@ -144,6 +144,37 @@ fn bad_input_errors_and_is_unchanged() {
     assert!(hollow(&cube(3.0), &HollowOptions::default()).is_err());
 }
 
+/// Where two bodies overlap the cavity must still come out empty.
+#[test]
+fn hollow_overlapping_bodies() {
+    let mut part = cube(30.0);
+    let mut other = cube(30.0);
+    let by = Vec3::new(8.0, 6.0, 4.0);
+    other.vertices.iter_mut().for_each(|v| *v += by);
+    let base = part.vertices.len() as u32;
+    part.vertices.extend(&other.vertices);
+    let moved = other.triangles.iter().map(|t| t.map(|i| i + base));
+    part.triangles_mut().extend(moved);
+    let opts = HollowOptions {
+        drain_holes: 0,
+        ..HollowOptions::default()
+    };
+    let h = hollow(&part, &opts).unwrap();
+    // The middle of the overlap: one cavity, so as many faces up as down above it.
+    let p = Vec3::new(4.1, 3.2, 17.0);
+    let turns: i32 = (h.mesh.triangles.iter())
+        .map(|t| t.map(|i| h.mesh.vertices[i as usize]))
+        .filter_map(|[a, b, c]| {
+            let n = (b - a).cross(c - a);
+            let side = |a: Vec3, b: Vec3| (a - p).truncate().perp_dot((b - p).truncate()) * n.z;
+            let hit = side(a, b) > 0.0 && side(b, c) > 0.0 && side(c, a) > 0.0;
+            let above = hit && (a - p).dot(n) * n.z > 0.0;
+            above.then_some(n.z.signum() as i32)
+        })
+        .sum();
+    assert_eq!(turns, 0);
+}
+
 #[test]
 fn hollow_box_wall_and_drains() {
     let solid = cube(30.0);

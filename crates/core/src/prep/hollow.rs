@@ -1,5 +1,7 @@
 //! Hollowing and drain holes (spec 2.1).
 
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
 use glam::{DVec3, Vec3};
 use manifold3d::Manifold;
 use rayon::prelude::*;
@@ -8,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::{rod, shells, solid, to_mesh};
 use crate::error::{Error, Result};
 use crate::mesh::Mesh;
+use crate::support::geom::{append, crossing};
 
 /// Internal lattice placed inside a hollow cavity.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -172,17 +175,26 @@ pub fn hollow(mesh: &Mesh, opts: &HollowOptions) -> Result<Hollowed> {
             opts.wall
         )));
     }
-    let mut shell = model;
-    for c in &cavities {
-        shell = shell.difference(c);
-    }
-    if opts.infill.enabled {
-        let lattice: Vec<Manifold> = cavities
-            .iter()
-            .map(|c| infill_lattice(c, &opts.infill))
-            .collect::<Result<_>>()?;
-        shell = shell.union(&Manifold::batch_union(&lattice));
-    }
+    let voids = if opts.infill.enabled {
+        let cut = cavities.iter().map(|c| without_lattice(c, &opts.infill));
+        cut.collect::<Result<_>>()?
+    } else {
+        cavities.clone()
+    };
+    let shell = if field.single && 3.0 * field.h <= opts.wall {
+        // Grid and simplification move a cavity by less than three voxels, so it
+        // cannot touch the surface. Its own surface turned inside out is enough;
+        // cutting it out takes minutes on some parts.
+        let mut shell = mesh.clone();
+        for v in &voids {
+            let mut v = to_mesh(v);
+            v.triangles_mut().iter_mut().for_each(|t| t.swap(1, 2));
+            append(&mut shell, &v);
+        }
+        shell
+    } else {
+        to_mesh(&voids.iter().fold(model, |shell, v| shell.difference(v)))
+    };
     let meshes: Vec<Mesh> = cavities.iter().map(to_mesh).collect();
     let mut holes = Vec::new();
     for c in &meshes {
@@ -199,7 +211,6 @@ pub fn hollow(mesh: &Mesh, opts: &HollowOptions) -> Result<Hollowed> {
             });
         }
     }
-    let shell = to_mesh(&shell);
     let mut out = shell.clone();
     if !holes.is_empty() {
         out = drill(&out, &holes)?;
@@ -215,9 +226,9 @@ pub fn hollow(mesh: &Mesh, opts: &HollowOptions) -> Result<Hollowed> {
     })
 }
 
-/// A lattice of struts clipped to one cavity: rods along all three axes at the
-/// infill spacing, so every strut meets the cavity wall or another strut.
-fn infill_lattice(cavity: &Manifold, infill: &InfillOptions) -> Result<Manifold> {
+/// A cavity less a lattice of struts: rods along all three axes at the infill
+/// spacing, so every strut meets the cavity wall or another strut.
+fn without_lattice(cavity: &Manifold, infill: &InfillOptions) -> Result<Manifold> {
     let Some(bb) = cavity.bounding_box() else {
         return Ok(Manifold::empty());
     };
@@ -268,7 +279,7 @@ fn infill_lattice(cavity: &Manifold, infill: &InfillOptions) -> Result<Manifold>
             rods.push(rod([min[0], y, z].into(), [max[0], y, z].into(), r));
         }
     }
-    Ok(cavity.intersection(&Manifold::batch_union(&rods)))
+    Ok(cavity.difference(&Manifold::batch_union(&rods)))
 }
 
 /// Subtracts the given holes from `mesh` (also used for manual drain holes).
@@ -338,16 +349,58 @@ fn closest_on_triangle(p: Vec3, [a, b, c]: [Vec3; 3]) -> Vec3 {
         .unwrap_or(a)
 }
 
+/// A narrow part of a triangle.
+struct Piece {
+    whole: [Vec3; 3],
+    /// Its bounding box.
+    lo: Vec3,
+    hi: Vec3,
+    /// Start and direction of its longest side; all of it is within `width`.
+    a: Vec3,
+    d: Vec3,
+    width: f32,
+}
+
+/// Halves a triangle until the pieces are at most `max` wide. `f` gets each piece,
+/// starting with its longest side, and its width.
+fn narrow([a, b, c]: [Vec3; 3], max: f32, f: &mut impl FnMut([Vec3; 3], f32)) {
+    let (ab, bc, ca) = (a.distance(b), b.distance(c), c.distance(a));
+    if bc > ab && bc >= ca {
+        return narrow([b, c, a], max, f);
+    }
+    if ca > ab {
+        return narrow([c, a, b], max, f);
+    }
+    let width = (b - a).cross(c - a).length() / ab.max(f32::MIN_POSITIVE);
+    if width <= max {
+        return f([a, b, c], width);
+    }
+    let middle = a.midpoint(b);
+    narrow([a, middle, c], max, f);
+    narrow([middle, b, c], max, f);
+}
+
+/// The range of `s` within 0 to 1 where `a + d * s` is within `r` of `at`. The
+/// first is above the second when there is none.
+fn part_near(a: f32, d: f32, at: f32, r: f32) -> (f32, f32) {
+    if d.abs() < 1e-6 {
+        return (0.0, 1.0);
+    }
+    let (s, t) = ((at - r - a) / d, (at + r - a) / d);
+    (s.min(t).max(0.0), s.max(t).min(1.0))
+}
+
 /// Grid of `depth_inside_surface - wall` (positive inside the cavity).
 struct Field {
     origin: Vec3,
     h: f32,
     n: [usize; 3],
     values: Vec<f32>,
+    /// False when a cavity lies where bodies overlap.
+    single: bool,
 }
 
 impl Field {
-    // ponytail: narrow-band splat per triangle; use a BVH if dense meshes are slow.
     fn new(mesh: &Mesh, opts: &HollowOptions) -> Result<Field> {
         let b = mesh
             .bounds()
@@ -380,39 +433,45 @@ impl Field {
         };
 
         // Signed crossings of a +Z ray through each column (winding number).
-        // The tiny offset keeps rays off shared edges and vertices.
+        // The tiny offset keeps rays off the walls of straight parts.
         let jitter = Vec3::new(1.234_5e-4, 2.345_6e-4, 0.0) * h;
         let mut columns: Vec<Vec<(f32, i32)>> = vec![Vec::new(); n[0] * n[1]];
-        for [a, b, c] in &tris {
-            let (a, b, c) = (*a - jitter, *b - jitter, *c - jitter);
-            let area = (b - a).truncate().perp_dot((c - a).truncate());
-            if area == 0.0 {
-                continue;
-            }
-            for j in range(a.y.min(b.y).min(c.y), a.y.max(b.y).max(c.y), 1) {
-                for i in range(a.x.min(b.x).min(c.x), a.x.max(b.x).max(c.x), 0) {
-                    let p = (origin + Vec3::new(i as f32, j as f32, 0.0) * h).truncate();
-                    let u = (b.truncate() - p).perp_dot(c.truncate() - p) / area;
-                    let v = (c.truncate() - p).perp_dot(a.truncate() - p) / area;
-                    let w = 1.0 - u - v;
-                    if u >= 0.0 && v >= 0.0 && w >= 0.0 {
-                        let z = u * a.z + v * b.z + w * c.z;
-                        columns[j * n[0] + i].push((z, area.signum() as i32));
-                    }
+        for tri in &tris {
+            // The margins cover rounding.
+            let [a, b, c] = *tri;
+            let lo = a.min(b).min(c) - jitter - 1e-3;
+            let hi = a.max(b).max(c) - jitter + 1e-3;
+            for j in range(lo.y, hi.y, 1) {
+                for i in range(lo.x, hi.x, 0) {
+                    let p = origin + Vec3::new(i as f32, j as f32, 0.0) * h + jitter;
+                    columns[j * n[0] + i].extend(crossing(tri, p.truncate()));
                 }
             }
         }
 
+        // Long thin triangles are common, and once tilted their boxes are mostly
+        // empty. So triangles are cut into narrow pieces, and cells are looked for
+        // along the longest side of each.
+        let mut parts: Vec<Piece> = Vec::with_capacity(tris.len());
         let mut slabs: Vec<Vec<usize>> = vec![Vec::new(); n[2]];
-        for (t, [a, b, c]) in tris.iter().enumerate() {
-            for k in range(
-                a.z.min(b.z).min(c.z) - band,
-                a.z.max(b.z).max(c.z) + band,
-                2,
-            ) {
-                slabs[k].push(t);
-            }
+        for tri in &tris {
+            narrow(*tri, band, &mut |[a, b, c], width| {
+                // The margins cover rounding.
+                let piece = Piece {
+                    whole: *tri,
+                    lo: a.min(b).min(c) - 1e-3,
+                    hi: a.max(b).max(c) + 1e-3,
+                    a,
+                    d: b - a,
+                    width: width + 1e-3,
+                };
+                for k in range(piece.lo.z - band, piece.hi.z + band, 2) {
+                    slabs[k].push(parts.len());
+                }
+                parts.push(piece);
+            });
         }
+        let single = AtomicBool::new(true);
         let mut values = vec![0.0f32; n[0] * n[1] * n[2]];
         values
             .par_chunks_mut(n[0] * n[1])
@@ -420,15 +479,36 @@ impl Field {
             .for_each(|(k, slab)| {
                 let z = origin.z + k as f32 * h;
                 slab.fill(band * band);
-                for &t in &slabs[k] {
-                    let [a, b, c] = tris[t];
-                    let (lo, hi) = (a.min(b).min(c) - band, a.max(b).max(c) + band);
-                    for j in range(lo.y, hi.y, 1) {
-                        for i in range(lo.x, hi.x, 0) {
+                for part in slabs[k].iter().map(|&i| &parts[i]) {
+                    let Piece { lo, hi, a, d, .. } = *part;
+                    let r = band + part.width;
+                    let per_len2 = 1.0 / d.length_squared().max(f32::MIN_POSITIVE);
+                    // The part of the side near this slab, then near each row.
+                    let (s0, s1) = part_near(a.z, d.z, z, r);
+                    let (y0, y1) = (a.y + d.y * s0, a.y + d.y * s1);
+                    for j in range(y0.min(y1) - r, y0.max(y1) + r, 1) {
+                        let (t0, t1) = part_near(a.y, d.y, origin.y + j as f32 * h, r);
+                        let (s0, s1) = (s0.max(t0), s1.min(t1));
+                        if s0 > s1 {
+                            continue;
+                        }
+                        let (x0, x1) = (a.x + d.x * s0, a.x + d.x * s1);
+                        for i in range(x0.min(x1) - r, x0.max(x1) + r, 0) {
                             let p = origin + Vec3::new(i as f32, j as f32, k as f32) * h;
-                            let d = closest_on_triangle(p, tris[t]).distance_squared(p);
                             let cell = &mut slab[j * n[0] + i];
-                            *cell = cell.min(d);
+                            // Most pieces are farther away than the best so far: by
+                            // their box, or by their longest side less the width.
+                            let gap = (lo - p).max(p - hi).max(Vec3::ZERO);
+                            if gap.length_squared() >= *cell {
+                                continue;
+                            }
+                            let q = p - a;
+                            let along = (q.dot(d) * per_len2).clamp(0.0, 1.0);
+                            let gap = q.distance(d * along) - part.width;
+                            if gap <= 0.0 || gap * gap < *cell {
+                                let d = closest_on_triangle(p, part.whole).distance_squared(p);
+                                *cell = cell.min(d);
+                            }
                         }
                     }
                 }
@@ -436,6 +516,9 @@ impl Field {
                     let winding: i32 = column.iter().filter(|c| c.0 > z).map(|c| c.1).sum();
                     let d = cell.sqrt();
                     *cell = if winding != 0 { d } else { -d } - opts.wall;
+                    if *cell > 0.0 && winding != 1 {
+                        single.store(false, Relaxed);
+                    }
                 }
             });
         Ok(Field {
@@ -443,6 +526,7 @@ impl Field {
             h,
             n,
             values,
+            single: single.into_inner(),
         })
     }
 
@@ -466,5 +550,45 @@ impl Field {
             lerp(x(j, k + 1), x(j + 1, k + 1), f.y),
             f.z,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Transform, cube, uv_sphere};
+
+    /// The grid must hold the distance to the closest of all triangles.
+    #[test]
+    fn grid_matches_a_search_of_all_triangles() {
+        // Slivers over the full height, big faces and small ones.
+        let mut column = uv_sphere(6.0, 90, 2);
+        column.vertices.iter_mut().for_each(|v| v.z *= 3.0);
+        let mut ball = uv_sphere(4.0, 24, 16);
+        ball.vertices.iter_mut().for_each(|v| v.x += 5.0);
+        for mesh in [column, cube(14.0), ball] {
+            for turn in [Vec3::ZERO, Vec3::new(0.4, 0.7, 0.2)] {
+                let mesh = mesh.transformed(&Transform::rotate(Vec3::Z, turn.z));
+                let mesh = mesh.transformed(&Transform::rotate(Vec3::X, turn.x));
+                let opts = HollowOptions {
+                    wall: 1.0,
+                    voxel: Some(0.6),
+                    ..HollowOptions::default()
+                };
+                let field = Field::new(&mesh, &opts).unwrap();
+                let band = opts.wall + 2.0 * field.h;
+                let (mut near, mut inside) = (0, 0);
+                for (at, value) in field.values.iter().enumerate() {
+                    let (i, rest) = (at % field.n[0], at / field.n[0]);
+                    let (j, k) = (rest % field.n[1], rest / field.n[1]);
+                    let p = field.origin + Vec3::new(i as f32, j as f32, k as f32) * field.h;
+                    let closest = closest_on_surface(&mesh, p).distance(p).min(band);
+                    assert!(((value + opts.wall).abs() - closest).abs() < 1e-4);
+                    near += usize::from(closest < band);
+                    inside += usize::from(*value > 0.0);
+                }
+                assert!(near > 1000 && inside > 100);
+            }
+        }
     }
 }

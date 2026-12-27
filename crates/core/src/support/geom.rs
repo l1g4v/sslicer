@@ -171,10 +171,10 @@ impl Bvh {
         best.map(|b| (b.1, b.2))
     }
 
-    /// Calls `f(z, triangle, area sign)` for every triangle the vertical line
-    /// through `(x, y)` crosses, leaving out what lies below `above`.
-    fn crossings(&self, x: f32, y: f32, above: f32, mut f: impl FnMut(f32, &[Vec3; 3], f32)) {
-        // Nudge off shared edges/vertices so each crossing counts once.
+    /// Calls `f(z, triangle, turn)` for every triangle the vertical line through
+    /// `(x, y)` crosses, leaving out what lies below `above`; see [`crossing`].
+    fn crossings(&self, x: f32, y: f32, above: f32, mut f: impl FnMut(f32, &[Vec3; 3], i32)) {
+        // Off the edges of straight parts, where walls have no height to report.
         let p = Vec2::new(x + 1.3e-5, y + 0.7e-5);
         self.walk(
             |bb| {
@@ -185,15 +185,8 @@ impl Bvh {
                     && bb.max.z >= above
             },
             |t| {
-                let [a, b, c] = t.map(|v| v.truncate());
-                let area = (b - a).perp_dot(c - a);
-                if area.abs() > 1e-12 {
-                    let u = (b - p).perp_dot(c - p) / area;
-                    let v = (c - p).perp_dot(a - p) / area;
-                    let w = 1.0 - u - v;
-                    if u >= 0.0 && v >= 0.0 && w >= 0.0 {
-                        f(u * t[0].z + v * t[1].z + w * t[2].z, t, area);
-                    }
+                if let Some((z, turn)) = crossing(t, p) {
+                    f(z, t, turn);
                 }
                 false
             },
@@ -212,13 +205,34 @@ impl Bvh {
     pub fn inside(&self, p: Vec3) -> bool {
         let mut w = 0i32;
         // The margin covers rounding of the interpolated height.
-        self.crossings(p.x, p.y, p.z - 1e-3, |z, _, area| {
+        self.crossings(p.x, p.y, p.z - 1e-3, |z, _, turn| {
             if z > p.z {
-                w += if area > 0.0 { 1 } else { -1 };
+                w += turn;
             }
         });
         w != 0
     }
+}
+
+/// Where the vertical line through `p` crosses a triangle: the height, and 1 for a
+/// face that looks up or -1 for one that looks down.
+///
+/// The turns of a closed surface always add up to 0. A line through a shared edge
+/// or corner counts as passing just beside it, on the same side for every triangle.
+pub(crate) fn crossing(t: &[Vec3; 3], p: Vec2) -> Option<(f32, i32)> {
+    // Swapping the ends of a side exactly negates its product.
+    let [a, b, c] = t.map(|v| v.truncate().as_dvec2() - p.as_dvec2());
+    let sides = [(b, c), (c, a), (a, b)].map(|(s, e)| (s.perp_dot(e), s, e));
+    let [u, v, w] = sides.map(|(d, s, e)| match d == 0.0 {
+        true => (s.x, s.y) < (e.x, e.y),
+        false => d > 0.0,
+    });
+    let area = sides[0].0 + sides[1].0 + sides[2].0;
+    if u != v || v != w || area == 0.0 {
+        return None;
+    }
+    let z: f64 = (0..3).map(|i| sides[i].0 * f64::from(t[i].z)).sum();
+    Some(((z / area) as f32, if u { 1 } else { -1 }))
 }
 
 fn closest_on_tri(p: Vec3, t: &[Vec3; 3]) -> Vec3 {
@@ -416,6 +430,7 @@ pub fn base_plate(mesh: &mut Mesh, feet: &[Vec2], offset: f32, height: f32, slot
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Transform, cube, uv_sphere};
 
     fn volume(m: &Mesh) -> f32 {
         m.triangles
@@ -483,5 +498,35 @@ mod tests {
             (300..2700).contains(&hits) && inside > 300,
             "{hits} {inside}"
         );
+    }
+
+    /// Lines through corners, sides and points next to them enter and leave a
+    /// closed surface equally often.
+    #[test]
+    fn crossings_of_a_closed_surface_cancel_out() {
+        let turned = |m: Mesh, x: f32, y: f32| {
+            let m = m.transformed(&Transform::rotate(Vec3::X, x));
+            m.transformed(&Transform::rotate(Vec3::Y, y))
+        };
+        // Thin slivers over the full height, and faces of all directions.
+        let mut column = uv_sphere(60.0, 400, 2);
+        column.vertices.iter_mut().for_each(|v| v.z *= 2.0);
+        let ball = uv_sphere(80.0, 60, 40);
+        for m in [cube(20.0), turned(column, 0.2, 0.3), turned(ball, 0.7, 0.1)] {
+            let corners: Vec<[Vec3; 3]> = (m.triangles.iter())
+                .map(|t| t.map(|i| m.vertices[i as usize]))
+                .collect();
+            let mut crossed = 0;
+            for t in corners.iter().step_by(7) {
+                for along in [0.0, 0.25, 0.5, 0.77] {
+                    let p = t[0].lerp(t[1], along).truncate();
+                    let hits = || corners.iter().filter_map(|t| crossing(t, p));
+                    assert_eq!(hits().map(|h| h.1).sum::<i32>(), 0, "{p}");
+                    assert!(hits().all(|h| h.0.is_finite()));
+                    crossed += usize::from(hits().count() > 0);
+                }
+            }
+            assert!(crossed > 0);
+        }
     }
 }

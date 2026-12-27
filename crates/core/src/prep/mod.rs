@@ -21,6 +21,7 @@ use rayon::prelude::*;
 
 use crate::error::{Error, Result};
 use crate::mesh::Mesh;
+use crate::support::geom::crossing;
 
 /// Number of `(open, over-shared)` directed edges. `(0, 0)` means watertight
 /// and consistently wound.
@@ -129,28 +130,13 @@ pub(crate) fn shells(mesh: &Mesh) -> Vec<Vec<usize>> {
     out
 }
 
-/// Ray-parity test of `p` against the given triangles (ray direction is skewed
-/// so it does not run along axis-aligned edges).
+/// Whether `p` is inside the closed surface made by the given triangles.
 pub(crate) fn inside(mesh: &Mesh, tris: &[usize], p: Vec3) -> bool {
-    let dir = Vec3::new(0.531_7, 0.287_3, 0.796_9);
-    let mut hits = 0;
-    for &i in tris {
-        let [a, b, c] = mesh.triangles[i].map(|v| mesh.vertices[v as usize]);
-        let (e1, e2) = (b - a, c - a);
-        let h = dir.cross(e2);
-        let det = e1.dot(h);
-        if det.abs() < 1e-12 {
-            continue;
-        }
-        let s = p - a;
-        let u = s.dot(h) / det;
-        let q = s.cross(e1);
-        let v = dir.dot(q) / det;
-        if u >= 0.0 && v >= 0.0 && u + v <= 1.0 && e2.dot(q) / det > 0.0 {
-            hits += 1;
-        }
-    }
-    hits % 2 == 1
+    let hits = tris.iter().filter(|&&i| {
+        let t = mesh.triangles[i].map(|v| mesh.vertices[v as usize]);
+        crossing(&t, p.truncate()).is_some_and(|c| c.0 > p.z)
+    });
+    hits.count() % 2 == 1
 }
 
 /// Copies the listed triangles into a standalone mesh.
