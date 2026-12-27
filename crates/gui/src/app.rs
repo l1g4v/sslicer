@@ -1637,6 +1637,29 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn removing_a_bed_names_where_its_parts_go() {
+        for (active, text) in [
+            (0, "Remove \"Bed 1\"? Its 1 part moves to \"Bed 2\"."),
+            (1, "Remove \"Bed 2\"? Its 1 part moves to \"Bed 1\"."),
+        ] {
+            let mut h = Harness::builder()
+                .with_size([1280.0, 1600.0])
+                .build_ui_state(|ui, app: &mut App| app.show(ui), app());
+            let app = h.state_mut();
+            app.edit(|p| Ok(p.add("a", sslicer_core::cube(20.0), 0)));
+            app.edit(|p| Ok(p.add("b", sslicer_core::cube(20.0), 1)));
+            app.show_plate(active);
+            h.run_steps(2);
+            click(&mut h, "Remove");
+            h.get_by_label(text);
+            click(&mut h, "Remove bed");
+            let left = &h.state().project;
+            assert_eq!(left.beds[0].name, format!("Bed {}", 2 - active));
+            assert_eq!(left.on_plate(0).count(), 2);
+        }
+    }
+
     /// Saved by the build before beds, settings and holes.
     #[test]
     fn project_from_before_the_merge_opens() {

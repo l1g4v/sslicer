@@ -340,19 +340,34 @@ impl Project {
         if bed >= self.beds.len() {
             return Err(bad(format!("bed {bed} does not exist")));
         }
-        let b = self.get(id)?.bounds();
-        let others = || self.on_plate(bed).filter(|i| i.id != id).map(Item::bounds);
-        let hits = others().any(|o| {
-            b.min.x < o.max.x && o.min.x < b.max.x && b.min.y < o.max.y && o.min.y < b.max.y
+        self.get(id)?;
+        self.move_group(&[id], bed);
+        Ok(())
+    }
+
+    /// Puts parts on a bed, keeping their layout. If any would run into a part
+    /// already there, they all go beside those parts together.
+    fn move_group(&mut self, ids: &[u32], bed: usize) {
+        let (group, rest): (Vec<&Item>, Vec<&Item>) =
+            self.items.iter().partition(|i| ids.contains(&i.id));
+        let group: Vec<Aabb> = group.into_iter().map(Item::bounds).collect();
+        let others: Vec<Aabb> = (rest.into_iter().filter(|i| i.plate == bed))
+            .map(Item::bounds)
+            .collect();
+        let hits = group.iter().any(|b| {
+            others.iter().any(|o| {
+                b.min.x < o.max.x && o.min.x < b.max.x && b.min.y < o.max.y && o.min.y < b.max.y
+            })
         });
-        let shift = match others().reduce(Aabb::merge) {
-            Some(all) if hits => all.max.x + 5.0 - b.min.x,
+        let merged = |all: Vec<Aabb>| all.into_iter().reduce(Aabb::merge);
+        let shift = match (merged(group), merged(others)) {
+            (Some(g), Some(o)) if hits => o.max.x + 5.0 - g.min.x,
             _ => 0.0,
         };
-        let item = self.get_mut(id)?;
-        item.carry(&Transform::translation(Vec3::X * shift));
-        item.plate = bed;
-        Ok(())
+        for item in self.items.iter_mut().filter(|i| ids.contains(&i.id)) {
+            item.carry(&Transform::translation(Vec3::X * shift));
+            item.plate = bed;
+        }
     }
 
     /// Adds a bed at the end and returns its index. `name` defaults to
@@ -389,7 +404,9 @@ impl Project {
     }
 
     /// Removes a bed and closes the gap in the numbering. Parts on it move to
-    /// the first bed left. A project always keeps at least one bed.
+    /// the first bed left, beside the parts there if they would run into them.
+    /// The active bed stays active unless it is the one removed. A project
+    /// always keeps at least one bed.
     pub fn remove_bed(&mut self, bed: usize) -> Result<()> {
         if self.beds.len() <= 1 {
             return Err(bad("a project must keep at least one bed"));
@@ -397,13 +414,14 @@ impl Project {
         if bed >= self.beds.len() {
             return Err(bad(format!("bed {bed} does not exist")));
         }
+        let ids: Vec<u32> = self.on_plate(bed).map(|i| i.id).collect();
+        self.move_group(&ids, usize::from(bed == 0));
         self.beds.remove(bed);
-        for item in &mut self.items {
-            if item.plate > bed {
-                item.plate -= 1;
-            } else if item.plate == bed {
-                item.plate = 0;
-            }
+        for item in self.items.iter_mut().filter(|i| i.plate > bed) {
+            item.plate -= 1;
+        }
+        if self.active_bed > bed {
+            self.active_bed -= 1;
         }
         self.active_bed = self.active_bed.min(self.beds.len() - 1);
         Ok(())

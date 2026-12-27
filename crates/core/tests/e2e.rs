@@ -386,3 +386,46 @@ fn bed_rules_keep_one_bed_and_isolate_edits() {
     assert_eq!(project.get(b).unwrap().plate, 0);
     assert!(project.remove_bed(0).is_err(), "still must keep one bed");
 }
+
+#[test]
+fn removing_a_bed_keeps_parts_apart_and_the_active_bed() {
+    // The first bed's parts go to the second, a later bed's to the first.
+    for removed in [0, 1] {
+        let mut project = Project::default();
+        let stay = project.add("stay", cube(20.0), 1 - removed);
+        let a = project.add("a", cube(20.0), removed);
+        let b = project.add("b", cube(20.0), removed);
+        project.move_by(b, 30.0, 0.0).unwrap();
+        project
+            .generate_supports(a, SupportParams::default())
+            .unwrap();
+        let before = project.clone();
+        project.remove_bed(removed).unwrap();
+
+        let min = |p: &Project, id| p.get(id).unwrap().bounds().min;
+        assert!(project.items.iter().all(|i| i.plate == 0));
+        assert_eq!(min(&project, stay), min(&before, stay));
+        let shift = min(&project, a) - min(&before, a);
+        assert!((min(&project, b) - min(&before, b) - shift).length() < 1e-3);
+        assert!(project.get(a).unwrap().supports.is_some());
+        for (i, p) in project.items.iter().enumerate() {
+            for q in &project.items[i + 1..] {
+                let (p, q) = (p.bounds(), q.bounds());
+                let apart = p.max.x <= q.min.x
+                    || q.max.x <= p.min.x
+                    || p.max.y <= q.min.y
+                    || q.max.y <= p.min.y;
+                assert!(apart, "{p:?} overlaps {q:?}");
+            }
+        }
+    }
+
+    for (active, removed, left) in [(1, 0, "Bed 2"), (2, 0, "Bed 3"), (0, 2, "Bed 1")] {
+        let mut project = Project::default();
+        project.add_bed(None);
+        project.add_bed(None);
+        project.set_active_bed(active).unwrap();
+        project.remove_bed(removed).unwrap();
+        assert_eq!(project.beds[project.active_bed].name, left);
+    }
+}

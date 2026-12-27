@@ -392,10 +392,14 @@ impl App {
         }
         if self.confirm_remove_bed {
             ui.horizontal_wrapped(|ui| {
-                let first = self.project.beds[0].name.clone();
+                let first = &beds[usize::from(active == 0)].1;
                 ui.label(format!(
-                    "Remove \"{active_name}\"? Its {parts} part{} move to \"{first}\".",
-                    if parts == 1 { "" } else { "s" }
+                    "Remove \"{active_name}\"? Its {parts} {} to \"{first}\".",
+                    if parts == 1 {
+                        "part moves"
+                    } else {
+                        "parts move"
+                    }
                 ));
                 if ui.button("Remove bed").clicked()
                     && self.edit(|p| p.remove_bed(active)).is_some()
