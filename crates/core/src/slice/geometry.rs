@@ -8,7 +8,10 @@
 //! in [`crate::slice`] then fills the interior and leaves reversed-winding
 //! inner shells (cavities) as holes.
 
+use std::borrow::Borrow;
+
 use glam::Vec3;
+use rayon::prelude::*;
 
 use crate::mesh::Mesh;
 
@@ -52,15 +55,19 @@ impl Segment {
 }
 
 /// Collect the directed cross-section segments of `meshes` at height `z`.
-pub fn cross_section(meshes: &[Mesh], z: f32) -> Vec<Segment> {
+pub fn cross_section<M: Borrow<Mesh>>(meshes: &[M], z: f32) -> Vec<Segment> {
     let mut segments = Vec::new();
-    for mesh in meshes {
-        for tri in &mesh.triangles {
-            let a = mesh.vertices[tri[0] as usize];
-            let b = mesh.vertices[tri[1] as usize];
-            let c = mesh.vertices[tri[2] as usize];
-            segments.extend(triangle_cross_section(a, b, c, z));
-        }
+    for mesh in meshes.iter().map(M::borrow) {
+        // Small meshes stay on one thread. Order is kept either way.
+        segments.par_extend(
+            mesh.triangles
+                .par_iter()
+                .with_min_len(1 << 16)
+                .filter_map(|tri| {
+                    let [a, b, c] = tri.map(|v| mesh.vertices[v as usize]);
+                    triangle_cross_section(a, b, c, z)
+                }),
+        );
     }
     segments
 }

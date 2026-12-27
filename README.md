@@ -25,6 +25,8 @@ This makes three programs in `target/release`: `sslicer-gui`, `sslicer-mcp` and 
 5. **Slice**: check the layers. Areas that start in mid-air are circled in red. They and hollows that would act as suction cups are listed under "Check these".
 6. **Export**: save the print file.
 
+Before slicing, "Inspect inside" above the 3D view (or I) cuts the plate open at a height and shows that layer's cross-section. Drag the slider, type a height in mm, or use Up, Down, Page Up and Page Down. It changes only the view, never the model or the print file. Once the plate is sliced, the Slice step shows the finished layers instead.
+
 Press F1 for keys and mouse controls. Undo is Ctrl+Z. Ctrl+S saves the project (`.sslicer`): parts, plates, editable supports, printer and resin.
 
 The same from a terminal:

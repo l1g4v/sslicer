@@ -377,12 +377,15 @@ pub fn world_meshes(scene: &Scene) -> Vec<Mesh> {
 /// resin's layer height; the range covers the scene's Z bounds.
 pub fn layer_grid(scene: &Scene, resin: &Resin) -> Option<(i64, u32)> {
     let bounds = scene.bounds()?;
-    let lh = resin.layer_height;
+    layer_span(bounds.min.z, bounds.max.z, resin.layer_height)
+}
+
+/// Layer grid for a height range: `(first_absolute_layer_index, layer_count)`.
+/// `None` when a value is not finite or the layer height is not positive.
+pub fn layer_span(z_min: f32, z_max: f32, lh: f32) -> Option<(i64, u32)> {
     if !lh.is_finite() || lh <= 0.0 {
         return None;
     }
-    let z_min = bounds.min.z;
-    let z_max = bounds.max.z;
     if !(z_min.is_finite() && z_max.is_finite()) {
         return None;
     }

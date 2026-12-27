@@ -13,11 +13,12 @@ use sslicer_core::prep::hollow::HollowOptions;
 use sslicer_core::prep::orient::{OrientWeights, Orientation};
 use sslicer_core::prep::repair::RepairOptions;
 use sslicer_core::prep::split::{SplitPlan, SplitSettings};
-use sslicer_core::project::{EXTENSION, Item, Project, Settings, Setup, Sliced};
+use sslicer_core::project::{EXTENSION, Item, Project, Settings, Setup, Sliced, Supported};
 use sslicer_core::support::{Preset, SupportParams, SupportSet};
 use sslicer_core::{Device, JobCtx, Mesh, Printer, Resin, SliceOptions, profile};
 
 use crate::camera::Camera;
+use crate::inspect::Inspector;
 use crate::layer;
 
 pub const ACCENT: Color32 = Color32::from_rgb(46, 160, 150);
@@ -127,6 +128,8 @@ pub struct App {
     pub layer_view: layer::View,
     pub layer_texture: Option<(TextureHandle, usize, layer::View, [usize; 2])>,
 
+    pub inspect: Inspector,
+
     pub import_path: String,
     pub export_path: String,
     pub overwrite: bool,
@@ -172,10 +175,7 @@ impl App {
             plate: 0,
             camera: Camera::for_volume(printer.volume_mm),
             params: SupportParams::default().with_film(printer.film),
-            layer_view: layer::View {
-                center: [0.0; 2],
-                scale: 0.0,
-            },
+            layer_view: layer::View::FIT,
             printers,
             resins,
             printer,
@@ -202,6 +202,7 @@ impl App {
             sliced: None,
             layer: 0,
             layer_texture: None,
+            inspect: Inspector::default(),
             import_path: String::new(),
             export_path: String::new(),
             overwrite: false,
@@ -251,6 +252,12 @@ impl App {
 
     pub fn item(&self) -> Option<&Item> {
         self.selected.and_then(|id| self.project.get(id).ok())
+    }
+
+    /// Supports to show; while anchors are edited, the old structure would mislead.
+    pub fn shown_supports<'a>(&self, item: &'a Item) -> Option<&'a Supported> {
+        let editing = self.draft.as_ref().is_some_and(|d| d.part == item.id);
+        item.supports.as_deref().filter(|_| !editing)
     }
 
     pub fn info_of(&self, id: u32) -> Option<&Info> {
@@ -868,22 +875,29 @@ impl App {
                 self.cancel();
             } else if self.tool == Tool::Drain {
                 self.tool = Tool::Move;
+            } else if self.inspected_z().is_some() {
+                self.toggle_inspect();
             } else {
                 self.anchors.clear();
                 self.notice = None;
             }
         }
-        if let Some(s) = &self.sliced {
-            let last = s.len() - 1;
+        if pressed(Modifiers::NONE, Key::I) {
+            self.toggle_inspect();
+        }
+        if self.layer_preview() || self.inspected_z().is_some() {
             for (key, by) in [
                 (Key::ArrowUp, 1),
                 (Key::ArrowDown, -1),
                 (Key::PageUp, 10),
                 (Key::PageDown, -10),
             ] {
-                if self.step >= Step::Slice && ui.memory(|m| m.focused().is_none()) {
-                    while pressed(Modifiers::NONE, key) {
-                        self.layer = self.layer.saturating_add_signed(by).min(last);
+                while pressed(Modifiers::NONE, key) {
+                    match &self.sliced {
+                        Some(s) if self.layer_preview() => {
+                            self.layer = self.layer.saturating_add_signed(by).min(s.len() - 1);
+                        }
+                        _ => self.step_inspect(by),
                     }
                 }
             }
@@ -1188,6 +1202,73 @@ mod tests {
         assert!(h.state().sliced.is_none());
         assert!(h.state().step == Step::Slice);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn inspecting_by_keyboard_changes_only_the_view() {
+        let mut h = Harness::builder()
+            .with_size([1280.0, 800.0])
+            .build_ui_state(|ui, app: &mut App| app.show(ui), {
+                let mut app = App::new(&Context::default());
+                app.resin.layer_height = 0.1;
+                app.edit(|p| {
+                    p.add("box", sslicer_core::hollow_box(20.0, 14.0), 0);
+                    Ok(())
+                });
+                app.selected = Some(app.project.items[0].id);
+                app.step = Step::Prepare;
+                app.unsaved = false;
+                app
+            });
+        let mesh = h.state().project.items[0].mesh.clone();
+        let key = |h: &mut Harness<'_, App>, k| {
+            h.key_press(k);
+            h.run_steps(3);
+            h.state().inspected_z()
+        };
+        h.run_steps(2);
+        assert_eq!(h.state().clip_z(), f32::MAX);
+
+        let start = key(&mut h, Key::I).unwrap();
+        assert!((start - 10.1).abs() < 1e-3, "{start}");
+        assert!((key(&mut h, Key::ArrowUp).unwrap() - 10.2).abs() < 1e-3);
+        assert!((key(&mut h, Key::PageDown).unwrap() - 9.2).abs() < 1e-3);
+        for _ in 0..12 {
+            key(&mut h, Key::PageUp);
+        }
+        assert_eq!(h.state().inspected_z(), Some(20.0));
+
+        // The slider steps one layer per arrow key once it has focus.
+        h.get_by_role(egui::accesskit::Role::Slider).focus();
+        h.run_steps(2);
+        assert!((key(&mut h, Key::ArrowLeft).unwrap() - 19.9).abs() < 1e-3);
+        h.get_by_label("Down").click();
+        h.run_steps(2);
+        assert!((h.state().inspected_z().unwrap() - 19.8).abs() < 1e-3);
+
+        // Typed heights are kept as typed, and limited to the part.
+        for (typed, z) in [("5.03", 5.03), ("999", 20.0), ("-4", 0.0)] {
+            let field = h.get_all_by_role(egui::accesskit::Role::SpinButton);
+            field.into_iter().next_back().unwrap().focus();
+            h.run_steps(2);
+            h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+            h.event(egui::Event::Text(typed.into()));
+            h.run_steps(2);
+            assert_eq!(key(&mut h, Key::Enter), Some(z));
+        }
+
+        let before = h.state().camera;
+        while h.ctx.memory(|m| m.focused().is_some()) {
+            key(&mut h, Key::Escape);
+        }
+        if h.state().inspected_z().is_some() {
+            key(&mut h, Key::Escape);
+        }
+        assert_eq!(h.state().inspected_z(), None);
+        assert_eq!(h.state().clip_z(), f32::MAX);
+        assert_eq!(h.state().camera.eye(), before.eye());
+        assert!(Arc::ptr_eq(&mesh, &h.state().project.items[0].mesh));
+        assert!(!h.state().unsaved);
     }
 
     #[test]

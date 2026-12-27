@@ -68,6 +68,31 @@ fn angle(c: Pos2, p: Pos2) -> f32 {
     (p.y - c.y).atan2(p.x - c.x)
 }
 
+/// First hit at or below `clip`, as the cut-open view shows it: `(distance,
+/// triangle)`, or no triangle where the cut goes through solid.
+fn raycast_below(mesh: &Mesh, o: Vec3, d: Vec3, clip: f32) -> Option<(f32, Option<usize>)> {
+    // From above, the ray starts at the cut.
+    let start = if o.z > clip {
+        if d.z >= 0.0 {
+            return None;
+        }
+        (clip - o.z) / d.z
+    } else {
+        0.0
+    };
+    let from = o + d * start;
+    let (t, tri) = mesh.raycast(from, d)?;
+    if from.z + d.z * t > clip {
+        return None;
+    }
+    let corners = mesh.triangles[tri].map(|v| mesh.vertices[v as usize]);
+    // Leaving through the back of a face means the ray began inside.
+    if start > 0.0 && geom::normal(&corners).dot(d) > 0.0 {
+        return Some((start, None));
+    }
+    Some((start + t, Some(tri)))
+}
+
 impl App {
     pub fn view3d(&mut self, ui: &mut Ui) {
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
@@ -128,12 +153,14 @@ impl App {
         self.overlay(ui, rect, pointer.hover_pos(), preview);
     }
 
-    /// Nearest part under the pointer: `(id, point, triangle)`.
-    fn pick(&self, rect: Rect, at: Pos2) -> Option<(u32, Vec3, usize)> {
+    /// Nearest visible part under the pointer: `(id, point, triangle)`. There is
+    /// no triangle on a cut face, where the clipping height goes through solid.
+    fn pick(&self, rect: Rect, at: Pos2) -> Option<(u32, Vec3, Option<usize>)> {
         let (o, d) = self.camera.ray(rect, at);
+        let clip = self.clip_z();
         self.project
             .on_plate(self.plate)
-            .filter_map(|i| i.mesh.raycast(o, d).map(|(t, tri)| (t, i.id, tri)))
+            .filter_map(|i| raycast_below(&i.mesh, o, d, clip).map(|(t, tri)| (t, i.id, tri)))
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(t, id, tri)| (id, o + d * t, tri))
     }
@@ -149,11 +176,12 @@ impl App {
     }
 
     fn pick_anchor(&self, rect: Rect, at: Pos2) -> Option<u32> {
-        let eye = self.camera.eye();
+        let (eye, clip) = (self.camera.eye(), self.clip_z());
         let (id, pos, _) = self
             .anchor_set()?
             .anchors
             .iter()
+            .filter(|a| a.pos.z <= clip)
             .filter_map(|a| {
                 let d = self.camera.project(rect, a.pos)?.distance(at);
                 (d < 9.0).then_some((a.id, a.pos, d))
@@ -333,7 +361,7 @@ impl App {
                 }
             }
             Drag::Anchor(id) => {
-                if let Some((part, point, _)) = self.pick(rect, at)
+                if let Some((part, point, Some(_))) = self.pick(rect, at)
                     && Some(part) == self.selected
                 {
                     self.edit_anchors(|set| {
@@ -343,11 +371,12 @@ impl App {
             }
             Drag::Box(from) => {
                 let area = Rect::from_two_pos(from, at);
-                let camera = self.camera;
+                let (camera, clip) = (self.camera, self.clip_z());
                 self.anchors = self
                     .anchor_set()
                     .into_iter()
                     .flat_map(|s| &s.anchors)
+                    .filter(|a| a.pos.z <= clip)
                     .filter(|a| {
                         camera
                             .project(rect, a.pos)
@@ -373,7 +402,7 @@ impl App {
         }
         let hit = self.pick(rect, at);
         if self.tool == Tool::Drain && self.step == Step::Prepare {
-            if let Some((id, point, tri)) = hit
+            if let Some((id, point, Some(tri))) = hit
                 && let Ok(item) = self.project.get(id)
             {
                 let m = &item.mesh;
@@ -391,8 +420,8 @@ impl App {
             return;
         }
         match hit {
-            Some((id, point, _)) => {
-                if self.selected == Some(id) && self.step == Step::Support {
+            Some((id, point, tri)) => {
+                if self.selected == Some(id) && self.step == Step::Support && tri.is_some() {
                     let mut added = None;
                     self.edit_anchors(|set| added = Some(set.add(point)));
                     self.anchors = added.into_iter().collect();
@@ -483,10 +512,6 @@ impl App {
     fn scene(&mut self, rect: Rect, preview: Option<Transform>) -> Scene3d {
         let mut draws = Vec::new();
         let slicing_view = self.step >= Step::Slice;
-        let sliced_z = match &self.sliced {
-            Some(s) if slicing_view => (self.layer + 1) as f32 * s.resin.layer_height,
-            _ => f32::MAX,
-        };
         let model = preview.map(|t| match self.drag {
             Some(Drag::Move { .. }) | None => affine(t),
             _ => {
@@ -529,9 +554,7 @@ impl App {
                     Mark::Outside
                 },
             });
-            // While anchors are edited, the old structure would be misleading.
-            let editing = self.draft.as_ref().is_some_and(|d| d.part == item.id);
-            if let (Some(s), false) = (&item.supports, editing) {
+            if let Some(s) = self.shown_supports(item) {
                 draws.push(Draw {
                     mesh: s.mesh.clone(),
                     model,
@@ -586,7 +609,7 @@ impl App {
         Scene3d {
             view: self.camera.matrix(rect),
             eye: self.camera.eye(),
-            clip_z: sliced_z,
+            clip_z: self.clip_z(),
             volume: self.printer.volume_mm,
             draws,
             lines: vec![
@@ -719,5 +742,29 @@ impl App {
             egui::FontId::proportional(13.0),
             Color32::from_gray(170),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picking_ignores_what_the_cut_hides() {
+        // 20 mm box with 3 mm walls, seen from straight above and below.
+        let mesh = sslicer_core::hollow_box(20.0, 14.0);
+        let hit = |x: f32, z: f32, dz: f32, clip: f32| {
+            raycast_below(&mesh, Vec3::new(x, 0.3, z), Vec3::Z * dz, clip)
+                .map(|(t, tri)| ((z + dz * t).round(), tri.is_some()))
+        };
+        assert_eq!(hit(1.0, 50.0, -1.0, f32::MAX), Some((20.0, true)));
+        // Cut through the cavity: its floor, or the cut face of the wall.
+        assert_eq!(hit(1.0, 50.0, -1.0, 10.0), Some((3.0, true)));
+        assert_eq!(hit(8.5, 50.0, -1.0, 10.0), Some((10.0, false)));
+        assert_eq!(hit(50.0, 50.0, -1.0, 10.0), None);
+        // From below, and looking up at what is hidden.
+        assert_eq!(hit(1.0, -50.0, 1.0, 10.0), Some((0.0, true)));
+        assert_eq!(hit(1.0, 10.0, 1.0, 12.0), None);
+        assert_eq!(hit(1.0, 50.0, 1.0, 10.0), None);
     }
 }
