@@ -79,7 +79,7 @@ pub fn cross_section<M: Borrow<Mesh>>(meshes: &[M], z: f32) -> Vec<Segment> {
 /// case. Each edge is interpolated from its lower to its upper vertex, so both
 /// triangles sharing it get bit-identical points. Loops therefore close exactly;
 /// a gap of one rounding step would let the fill leak across a whole row.
-fn triangle_cross_section(a: Vec3, b: Vec3, c: Vec3, z: f32) -> Option<Segment> {
+pub(crate) fn triangle_cross_section(a: Vec3, b: Vec3, c: Vec3, z: f32) -> Option<Segment> {
     let (mut up, mut down) = (None, None);
     for (p, q) in [(a, b), (b, c), (c, a)] {
         let at = |lo: Vec3, hi: Vec3| Some(lo.lerp(hi, (z - lo.z) / (hi.z - lo.z)));

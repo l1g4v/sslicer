@@ -17,7 +17,7 @@ use sslicer_core::prep::repair::{RepairOptions, repair};
 use sslicer_core::prep::split::{PegOptions, SplitOptions, apply_split, plan_split};
 use sslicer_core::prep::volume;
 use sslicer_core::slice::{Device, JobCtx, SliceOptions};
-use sslicer_core::support::{self, Mode, Preset, SupportParams, SupportSet, geom};
+use sslicer_core::support::{self, Mode, Preset, Region, SupportParams, SupportSet, Surface, geom};
 use sslicer_core::{Mesh, Printer, Resin, Scene, SliceGrid, export_stl, import_scene};
 use sslicer_core::{export, profile};
 
@@ -304,16 +304,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 p.fit_lift();
             }
             let part = support::lift(&part, p.z_lift_mm);
+            part.validate()?;
+            let on = Surface::new(&part);
             let set = match loaded {
                 Some(mut set) => {
                     set.shift_z(p.z_lift_mm - set.params.z_lift_mm);
                     set.params = p;
                     set
                 }
-                None => SupportSet::generate(&part, p)?,
+                None => {
+                    let mut set = SupportSet::new(p);
+                    set.regenerate_on(&on, Region::ALL)?;
+                    set
+                }
             };
-            let supports = set.build(&part);
-            let report = support::validate(&part, &set, &supports);
+            let supports = set.build_on(&on);
+            let report = support::validate_on(&on, &set, &supports);
             let mut mesh = supports.mesh.clone();
             if !supports_only {
                 geom::append(&mut mesh, &part);

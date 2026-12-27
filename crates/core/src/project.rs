@@ -32,9 +32,9 @@ use crate::prep::{edge_defects, volume};
 use crate::profile::{Format, Printer, Resin};
 use crate::scene::{Scene, Transform};
 use crate::slice::{JobCtx, Layer, Run, SliceOptions, SliceStats, slice};
-use crate::support::{Cup, Island, Region, Report, SupportParams, SupportSet};
+use crate::support::{Cup, Island, Region, Report, SupportParams, SupportSet, Surface};
 use crate::support::{find_cups, find_islands};
-use crate::support::{geom, lift, validate};
+use crate::support::{geom, lift, validate_on};
 
 pub use file::{EXTENSION, Setup};
 pub use settings::Settings;
@@ -603,29 +603,36 @@ impl Project {
             }
             None => SupportSet::new(params),
         };
-        set.regenerate(&part, Region::ALL).map_err(Error::Prep)?;
-        self.build(id, part, set)
+        part.validate().map_err(|e| Error::Prep(e.to_string()))?;
+        let on = Surface::new(&part);
+        set.regenerate_on(&on, Region::ALL).map_err(Error::Prep)?;
+        let built = Self::supported(&on, set);
+        self.rest_on(id, part, built)
     }
 
     /// Rebuilds the support geometry from an edited anchor set.
     pub fn set_supports(&mut self, id: u32, set: SupportSet) -> Result<()> {
         set.validate().map_err(Error::Prep)?;
         let part = lift(&self.get(id)?.mesh, set.params.z_lift_mm);
-        self.build(id, part, set)
+        let built = Self::supported(&Surface::new(&part), set);
+        self.rest_on(id, part, built)
     }
 
-    fn build(&mut self, id: u32, part: Mesh, set: SupportSet) -> Result<()> {
-        let built = set.build(&part);
-        let report = validate(&part, &set, &built);
-        let item = self.get_mut(id)?;
-        item.rest_at(set.params.z_lift_mm);
-        item.mesh = Arc::new(part);
-        item.supports = Some(Arc::new(Supported {
+    fn supported(on: &Surface, set: SupportSet) -> Supported {
+        let built = set.build_on(on);
+        Supported {
+            report: validate_on(on, &set, &built),
             set,
             mesh: Arc::new(built.mesh),
             lattice: built.lattice,
-            report,
-        }));
+        }
+    }
+
+    fn rest_on(&mut self, id: u32, part: Mesh, supports: Supported) -> Result<()> {
+        let item = self.get_mut(id)?;
+        item.rest_at(supports.set.params.z_lift_mm);
+        item.mesh = Arc::new(part);
+        item.supports = Some(Arc::new(supports));
         Ok(())
     }
 

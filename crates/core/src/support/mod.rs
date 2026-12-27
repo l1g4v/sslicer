@@ -22,11 +22,14 @@ pub mod geom;
 mod params;
 mod route;
 
-use glam::{Vec2, Vec3};
+use std::collections::HashMap;
+
+use glam::{IVec3, Vec2, Vec3};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::mesh::Mesh;
-use detect::{Raster, Sample};
+use detect::{LayerComps, Minimum, Raster, Sample};
 use geom::Bvh;
 
 pub use params::{Cross, Mode, Preset, SupportParams};
@@ -138,6 +141,71 @@ pub struct Report {
     pub anchor_count: usize,
     /// Union volume of supports and raft, mm³.
     pub support_volume_mm3: f32,
+}
+
+/// A part prepared for support work. Reuse it for [`SupportSet::regenerate_on`],
+/// [`SupportSet::build_on`] and [`validate_on`] while the part does not change.
+pub struct Surface<'a> {
+    part: &'a Mesh,
+    bvh: Bvh,
+    minima: Vec<Minimum>,
+}
+
+impl<'a> Surface<'a> {
+    /// The part must pass [`Mesh::validate`].
+    pub fn new(part: &'a Mesh) -> Surface<'a> {
+        let bvh = Bvh::new(part);
+        let minima = detect::local_minima(part, &bvh);
+        Surface { part, bvh, minima }
+    }
+}
+
+/// Anchor positions by cube, so that spacing checks look only nearby.
+struct Near {
+    side: f32,
+    cubes: HashMap<IVec3, Vec<Vec3>>,
+}
+
+impl Near {
+    fn new(side: f32, anchors: &[Anchor]) -> Near {
+        let mut near = Near {
+            side,
+            cubes: HashMap::new(),
+        };
+        anchors.iter().for_each(|a| near.insert(a.pos));
+        near
+    }
+
+    fn cube(&self, p: Vec3) -> IVec3 {
+        (p / self.side).floor().as_ivec3()
+    }
+
+    fn insert(&mut self, p: Vec3) {
+        self.cubes.entry(self.cube(p)).or_default().push(p);
+    }
+
+    /// A position for which `hit` holds; it must not hold beyond `spacing` of `p`.
+    fn find(&self, p: Vec3, spacing: f32, hit: impl Fn(Vec3) -> bool) -> Option<Vec3> {
+        // The margin covers rounding at the border of a cube.
+        let reach = Vec3::splat(spacing + 1e-3);
+        let (lo, hi) = (self.cube(p - reach), self.cube(p + reach));
+        (lo.x..=hi.x)
+            .flat_map(|x| (lo.y..=hi.y).map(move |y| (x, y)))
+            .flat_map(|(x, y)| (lo.z..=hi.z).map(move |z| IVec3::new(x, y, z)))
+            .filter_map(|c| self.cubes.get(&c))
+            .flatten()
+            .copied()
+            .find(|a| hit(*a))
+    }
+
+    /// An anchor closer to `p` than `spacing`.
+    fn blocker(&self, p: Vec3, spacing: f32) -> Option<Vec3> {
+        self.find(p, spacing, |a| a.distance_squared(p) < spacing * spacing)
+    }
+
+    fn any(&self, p: Vec3, spacing: f32) -> bool {
+        self.blocker(p, spacing).is_some()
+    }
 }
 
 /// Translates the part so its lowest point sits at `z`.
@@ -266,30 +334,62 @@ impl SupportSet {
     pub fn regenerate(&mut self, part: &Mesh, region: Region) -> Result<(), String> {
         self.params.validate()?;
         part.validate().map_err(|e| e.to_string())?;
+        self.regenerate_on(&Surface::new(part), region)
+    }
+
+    /// [`SupportSet::regenerate`] on a prepared part.
+    pub fn regenerate_on(&mut self, on: &Surface, region: Region) -> Result<(), String> {
+        self.params.validate()?;
         self.anchors
             .retain(|a| a.locked || a.kind == Kind::Manual || !region.contains(a.pos));
         let p = self.params.clone();
-        let bvh = Bvh::new(part);
+        // No smaller than the widest check, or that check would visit many cubes.
+        let widest = (p.anchor_distance_mm)
+            .max(p.border_anchor_distance_mm)
+            .max(p.lowest_anchor_distance_mm);
+        let mut near = Near::new(3.0 * widest, &self.anchors);
         if p.mode == Mode::Grid {
-            self.grid_baseline(part, &bvh, region);
+            self.grid_baseline(on, &mut near, region);
             return Ok(());
         }
-        let minima = detect::local_minima(part, &bvh);
-        let samples = detect::overhang_samples(part, &bvh, &p, &minima);
-
-        for m in &minima {
-            self.try_add(&bvh, region, m.pos, m.normal, Kind::LocalMin, 0.5);
+        for m in &on.minima {
+            self.try_add(
+                &on.bvh,
+                &mut near,
+                region,
+                m.pos,
+                m.normal,
+                Kind::LocalMin,
+                0.5,
+            );
         }
-        self.islands(part, &bvh, region);
-        for s in &samples {
-            let kind = if s.border {
-                Kind::Border
-            } else {
-                Kind::Overhang
-            };
-            self.try_add(&bvh, region, s.pos, s.normal, kind, s.spacing);
+        self.islands(on, &mut near, region);
+        let samples = detect::overhang_samples(on.part, &p, &on.minima, &near, None);
+        // Few candidates pass the spacing check, but those that do are costly.
+        // Look ahead in parallel, then add in order: anchors only ever block more.
+        for ahead in samples.chunks(2048) {
+            let open: Vec<bool> = ahead
+                .par_iter()
+                .with_min_len(64)
+                .map(|s| {
+                    !self.blocked(region, s.pos)
+                        && !near.any(s.pos, s.spacing)
+                        && self.fits(&on.bvh, s.pos, s.normal, Kind::Overhang)
+                })
+                .collect();
+            for (s, _) in ahead.iter().zip(open).filter(|(_, open)| *open) {
+                if !near.any(s.pos, s.spacing) {
+                    let kind = if s.border {
+                        Kind::Border
+                    } else {
+                        Kind::Overhang
+                    };
+                    self.insert(s.pos, s.normal, kind);
+                    near.insert(s.pos);
+                }
+            }
         }
-        self.load_pass(part, &bvh, region, &samples);
+        self.load_pass(on, &mut near, region);
         // ponytail: no prune pass; greedy spacing rarely over-places. Add if contact counts matter more.
         Ok(())
     }
@@ -300,24 +400,8 @@ impl SupportSet {
             || self.tombstones.iter().any(|t| t.distance(pos) < 0.5)
     }
 
-    /// Adds an anchor unless one is within `spacing` or its head cannot fit.
-    fn try_add(
-        &mut self,
-        bvh: &Bvh,
-        region: Region,
-        pos: Vec3,
-        n: Vec3,
-        kind: Kind,
-        spacing: f32,
-    ) -> bool {
-        if self.blocked(region, pos)
-            || self
-                .anchors
-                .iter()
-                .any(|a| a.pos.distance_squared(pos) < spacing * spacing)
-        {
-            return false;
-        }
+    /// Whether a contact head has room at a surface point.
+    fn fits(&self, bvh: &Bvh, pos: Vec3, n: Vec3, kind: Kind) -> bool {
         // A head needs open space below the contact.
         let probe =
             pos + (n + Vec3::NEG_Z).normalize_or(Vec3::NEG_Z) * self.params.tip_length_mm * 0.35;
@@ -331,18 +415,36 @@ impl SupportSet {
         if matches!(kind, Kind::Overhang | Kind::Border | Kind::Load) {
             let end =
                 pos + (n + Vec3::NEG_Z * 2.0).normalize_or(Vec3::NEG_Z) * self.params.tip_length_mm;
-            if bvh.capsule_hits(end, end, self.params.strut_diameter_mm / 2.0 + 0.05) {
-                return false;
-            }
+            return detect::exposed(bvh, pos, n)
+                && !bvh.capsule_hits(end, end, self.params.strut_diameter_mm / 2.0 + 0.05);
+        }
+        true
+    }
+
+    /// Adds an anchor unless one is within `spacing` or its head cannot fit.
+    #[allow(clippy::too_many_arguments)]
+    fn try_add(
+        &mut self,
+        bvh: &Bvh,
+        near: &mut Near,
+        region: Region,
+        pos: Vec3,
+        n: Vec3,
+        kind: Kind,
+        spacing: f32,
+    ) -> bool {
+        if self.blocked(region, pos) || near.any(pos, spacing) || !self.fits(bvh, pos, n, kind) {
+            return false;
         }
         self.insert(pos, n, kind);
+        near.insert(pos);
         true
     }
 
     /// One anchor (or a few) for every region that starts in mid-air.
-    fn islands(&mut self, part: &Mesh, bvh: &Bvh, region: Region) {
+    fn islands(&mut self, on: &Surface, near: &mut Near, region: Region) {
         let p = self.params.clone();
-        let meshes = std::slice::from_ref(part);
+        let meshes = std::slice::from_ref(on.part);
         let Some(raster) = Raster::new(meshes, p.cell_mm, p.layer_height_mm) else {
             return;
         };
@@ -351,43 +453,52 @@ impl SupportSet {
                 return;
             }
             let z = (layer.k as f32 + 0.5) * raster.lh;
-            for comp in layer.comps.iter().filter(|c| c.below.is_empty()) {
-                if (comp.cells.len() as f32) * raster.cell_area() < TINY_ISLAND_MM2 {
+            for (i, comp) in layer.comps.iter().enumerate() {
+                if !comp.below.is_empty()
+                    || (comp.count as f32) * raster.cell_area() < TINY_ISLAND_MM2
+                {
                     continue;
                 }
-                let mean = comp.cells.iter().map(|&c| raster.pos(c)).sum::<Vec2>()
-                    / comp.cells.len() as f32;
-                let extent = comp
-                    .cells
-                    .iter()
-                    .map(|&c| raster.pos(c).distance(mean))
-                    .fold(0.0, f32::max)
-                    * 2.0;
+                let cells = || layer.cells(i).map(|c| raster.pos(c));
+                let mean = cells().sum::<Vec2>() / comp.count as f32;
+                let extent = cells().map(|q| q.distance(mean)).fold(0.0, f32::max) * 2.0;
                 // Centre of mass, or the nearest cell when it falls outside.
                 let nearest = |to: Vec2| {
-                    comp.cells
-                        .iter()
-                        .map(|&c| raster.pos(c))
+                    cells()
                         .min_by(|a, b| a.distance_squared(to).total_cmp(&b.distance_squared(to)))
                         .expect("component has cells")
                 };
                 let mut wanted = vec![nearest(mean)];
                 if extent > 1.65 {
                     // Spread over the footprint, one per anchor spacing.
-                    for &c in &comp.cells {
-                        let q = raster.pos(c);
-                        if wanted.iter().all(|w| w.distance(q) >= p.anchor_distance_mm) {
-                            wanted.push(q);
+                    let gap = p.anchor_distance_mm;
+                    let mut placed = Near::new(2.0 * gap, &[]);
+                    placed.insert(wanted[0].extend(0.0));
+                    // What blocks one cell mostly blocks the next one too.
+                    let mut last = wanted[0];
+                    for q in cells() {
+                        if last.distance(q) < gap {
+                            continue;
+                        }
+                        let at = q.extend(0.0);
+                        match placed.find(at, gap, |w| w.truncate().distance(q) < gap) {
+                            Some(w) => last = w.truncate(),
+                            None => {
+                                last = q;
+                                wanted.push(q);
+                                placed.insert(at);
+                            }
                         }
                     }
                 }
                 for q in wanted {
-                    let hit = bvh.vertical_hits(q.x, q.y).into_iter().rfind(|(hz, n)| {
+                    let hit = on.bvh.vertical_hits(q.x, q.y).into_iter().rfind(|(hz, n)| {
                         n.z < 0.0 && *hz <= z + 1e-4 && *hz > z - 2.0 * raster.lh - 0.1
                     });
                     if let Some((hz, n)) = hit {
                         self.try_add(
-                            bvh,
+                            &on.bvh,
+                            near,
                             region,
                             q.extend(hz),
                             n,
@@ -401,10 +512,16 @@ impl SupportSet {
     }
 
     /// Adds anchors (then bigger tips) until every body can resist peel.
-    fn load_pass(&mut self, part: &Mesh, bvh: &Bvh, region: Region, samples: &[Sample]) {
+    fn load_pass(&mut self, on: &Surface, near: &mut Near, region: Region) {
         let spacing = self.params.lowest_anchor_distance_mm / 2.0;
+        // Candidates are many, so collect them only when some body needs them.
+        if load_walk(on.part, &self.params, &self.anchors, None).is_empty() {
+            return;
+        }
+        let p = &self.params;
+        let samples = detect::overhang_samples(on.part, p, &on.minima, near, Some(spacing));
         for (_, demand, capacity, body) in
-            load_walk(part, &self.params, &self.anchors, Some(samples))
+            load_walk(on.part, &self.params, &self.anchors, Some(&samples))
         {
             // Re-walk is unnecessary: each body lists its own candidates.
             let mut have = capacity;
@@ -413,7 +530,7 @@ impl SupportSet {
                     break;
                 }
                 let s = &samples[s];
-                if self.try_add(bvh, region, s.pos, s.normal, Kind::Load, spacing) {
+                if self.try_add(&on.bvh, near, region, s.pos, s.normal, Kind::Load, spacing) {
                     have += tip_capacity(&self.params, None);
                 }
             }
@@ -422,7 +539,7 @@ impl SupportSet {
                 for a in self
                     .anchors
                     .iter_mut()
-                    .filter(|a| body.anchors.contains(&a.id))
+                    .filter(|a| body.anchors.iter().any(|b| b.0 == a.id))
                 {
                     if !a.locked && a.kind != Kind::Manual && region.contains(a.pos) {
                         a.tip_diameter = Some(d.min(self.params.tip_base_diameter_mm));
@@ -433,8 +550,8 @@ impl SupportSet {
     }
 
     /// Baseline for comparison: 2 mm XY grid on every face below the critical angle.
-    fn grid_baseline(&mut self, part: &Mesh, bvh: &Bvh, region: Region) {
-        let Some(b) = part.bounds() else { return };
+    fn grid_baseline(&mut self, on: &Surface, near: &mut Near, region: Region) {
+        let Some(b) = on.part.bounds() else { return };
         let min_down = self.params.critical_angle_deg.to_radians().cos();
         let (i0, i1) = (
             (b.min.x / 2.0).floor() as i32,
@@ -446,10 +563,10 @@ impl SupportSet {
         );
         for j in j0..=j1 {
             for i in i0..=i1 {
-                for (z, n) in bvh.vertical_hits(i as f32 * 2.0, j as f32 * 2.0) {
+                for (z, n) in on.bvh.vertical_hits(i as f32 * 2.0, j as f32 * 2.0) {
                     let pos = Vec3::new(i as f32 * 2.0, j as f32 * 2.0, z);
-                    if -n.z > min_down + 1e-4 && !bvh.inside(pos + n * 0.02) {
-                        self.try_add(bvh, region, pos, n, Kind::Overhang, 0.1);
+                    if -n.z > min_down + 1e-4 && !on.bvh.inside(pos + n * 0.02) {
+                        self.try_add(&on.bvh, near, region, pos, n, Kind::Overhang, 0.1);
                     }
                 }
             }
@@ -460,10 +577,21 @@ impl SupportSet {
     /// away from, snap to it. Anchors over 2 mm off the part come back in
     /// [`Supports::unrouted`]: their tips would touch nothing.
     pub fn build(&self, part: &Mesh) -> Supports {
-        let bvh = Bvh::new(part);
+        self.build_with(&Bvh::new(part))
+    }
+
+    /// [`SupportSet::build`] on a prepared part.
+    pub fn build_on(&self, on: &Surface) -> Supports {
+        self.build_with(&on.bvh)
+    }
+
+    fn build_with(&self, bvh: &Bvh) -> Supports {
         let (mut anchors, mut off) = (Vec::new(), Vec::new());
-        for a in &self.anchors {
-            let Some((q, n)) = bvh.closest(a.pos, 2.0) else {
+        let at: Vec<_> = (self.anchors.par_iter())
+            .map(|a| bvh.closest(a.pos, 2.0))
+            .collect();
+        for (a, at) in self.anchors.iter().zip(at) {
+            let Some((q, n)) = at else {
                 off.push(Unrouted {
                     id: a.id,
                     pos: a.pos,
@@ -477,7 +605,7 @@ impl SupportSet {
             }
             anchors.push(a);
         }
-        let mut out = route::build(&bvh, &anchors, &self.params);
+        let mut out = route::build(bvh, &anchors, &self.params);
         out.unrouted.extend(off);
         out.unrouted.sort_by_key(|u| u.id);
         out
@@ -492,13 +620,16 @@ fn tip_capacity(p: &SupportParams, d: Option<f32>) -> f32 {
 
 #[derive(Default, Clone)]
 struct Body {
-    anchors: Vec<u32>,
+    /// Ids and what each tip holds, N.
+    anchors: Vec<(u32, f32)>,
+    /// Sum over `anchors`.
+    capacity: f32,
     candidates: Vec<usize>,
     plate: bool,
 }
 
-/// `(layer, cell, position, sample index, anchor id)` waiting for its layer.
-type Pending = (u32, u32, Vec3, Option<usize>, Option<u32>);
+/// `(layer, cell, sample index, anchor id and capacity)` waiting for its layer.
+type Pending = (u32, u32, Option<usize>, Option<(u32, f32)>);
 
 /// Walks the layers bottom-up tracking connected bodies (spec 4.4). Returns the
 /// worst short layer per body: `(layer, demand N, capacity N, body)`.
@@ -514,39 +645,31 @@ fn load_walk(
     };
     let layer_of = |z: f32| (z / raster.lh).floor().max(0.0) as u32;
     let mut queue: Vec<Pending> = anchors
-        .iter()
+        .par_iter()
         .map(|a| {
             (
                 layer_of(a.pos.z),
                 raster.at(a.pos.truncate()),
-                a.pos,
                 None,
-                Some(a.id),
+                Some((a.id, tip_capacity(p, a.tip_diameter))),
             )
         })
         .chain(
             samples
                 .unwrap_or_default()
-                .iter()
+                .par_iter()
                 .enumerate()
                 .map(|(i, s)| {
                     (
                         layer_of(s.pos.z),
                         raster.at(s.pos.truncate()),
-                        s.pos,
                         Some(i),
                         None,
                     )
                 }),
         )
         .collect();
-    queue.sort_by_key(|q| q.0);
-    let capacity_of = |ids: &[u32]| -> f32 {
-        ids.iter()
-            .filter_map(|id| anchors.iter().find(|a| a.id == *id))
-            .map(|a| tip_capacity(p, a.tip_diameter))
-            .sum()
-    };
+    queue.par_sort_by_key(|q| q.0);
 
     let mut set: Vec<usize> = Vec::new();
     let mut bodies: Vec<Body> = Vec::new();
@@ -566,13 +689,16 @@ fn load_walk(
         for comp in &layer.comps {
             let mut id = None;
             for &b in &comp.below {
-                let r = find(&mut set, prev_body[b as usize - 1]);
+                let r = find(&mut set, prev_body[b as usize]);
                 match id {
                     None => id = Some(r),
                     Some(keep) if keep != r => {
                         set[r] = keep;
                         let other = std::mem::take(&mut bodies[r]);
-                        bodies[keep].anchors.extend(other.anchors);
+                        for a in other.anchors {
+                            bodies[keep].capacity += a.1;
+                            bodies[keep].anchors.push(a);
+                        }
                         bodies[keep].candidates.extend(other.candidates);
                         bodies[keep].plate |= other.plate;
                     }
@@ -595,18 +721,16 @@ fn load_walk(
             next += 1;
         }
         pending.retain(|&i| {
-            let (k, cell, _, sample, anchor) = queue[i];
-            let near = raster
-                .around(cell, 3)
-                .find(|&c| layer.labels[c as usize] != 0);
-            let Some(c) = near else {
+            let (k, cell, sample, anchor) = queue[i];
+            let Some(comp) = raster.near(layer, cell, 3) else {
                 return layer.k < k + 8;
             };
-            let body = find(&mut set, cur[layer.labels[c as usize] as usize - 1]);
+            let body = find(&mut set, cur[comp]);
             if let Some(s) = sample {
                 bodies[body].candidates.push(s);
             }
             if let Some(a) = anchor {
+                bodies[body].capacity += a.1;
                 bodies[body].anchors.push(a);
             }
             false
@@ -614,7 +738,7 @@ fn load_walk(
         let mut area: std::collections::BTreeMap<usize, f32> = Default::default();
         for (i, comp) in layer.comps.iter().enumerate() {
             let r = find(&mut set, cur[i]);
-            *area.entry(r).or_default() += comp.cells.len() as f32 * raster.cell_area();
+            *area.entry(r).or_default() += comp.count as f32 * raster.cell_area();
         }
         for (body, a) in area {
             if bodies[body].plate {
@@ -622,7 +746,7 @@ fn load_walk(
             }
             // kPa * mm² = mN
             let demand = p.sigma_film_kpa * a * 1e-3 * p.safety_factor;
-            let cap = capacity_of(&bodies[body].anchors);
+            let cap = bodies[body].capacity;
             if cap < demand && worst.get(&body).is_none_or(|w| demand - cap > w.1 - w.2) {
                 worst.insert(body, (layer.k, demand, cap));
             }
@@ -639,9 +763,9 @@ fn load_walk(
 }
 
 /// The cell nearest the centroid, which may lie outside a bent region.
-fn middle(raster: &Raster, cells: &[u32]) -> Vec2 {
-    let at = || cells.iter().map(|&c| raster.pos(c));
-    let mean = at().sum::<Vec2>() / cells.len() as f32;
+fn middle(raster: &Raster, layer: &LayerComps, comp: usize) -> Vec2 {
+    let at = || layer.cells(comp).map(|c| raster.pos(c));
+    let mean = at().sum::<Vec2>() / layer.comps[comp].count as f32;
     at().min_by(|a, b| {
         a.distance_squared(mean)
             .total_cmp(&b.distance_squared(mean))
@@ -660,13 +784,16 @@ pub fn find_islands(meshes: &[Mesh], cell_mm: f32, layer_height: f32) -> (Vec<Is
         if layer.k == 0 {
             return;
         }
-        for comp in layer.comps.iter().filter(|c| c.below.is_empty()) {
-            let area_mm2 = comp.cells.len() as f32 * raster.cell_area();
+        for (i, comp) in layer.comps.iter().enumerate() {
+            if !comp.below.is_empty() {
+                continue;
+            }
+            let area_mm2 = comp.count as f32 * raster.cell_area();
             if area_mm2 < TINY_ISLAND_MM2 {
                 tiny += 1;
                 continue;
             }
-            let c = middle(&raster, &comp.cells);
+            let c = middle(&raster, layer, i);
             islands.push(Island {
                 layer: layer.k,
                 pos: c.extend((layer.k as f32 + 0.5) * raster.lh),
@@ -734,7 +861,7 @@ pub fn find_cups(meshes: &[Mesh], layer_height: f32) -> Vec<Cup> {
                 first: (
                     layer.k,
                     if starts {
-                        middle(&raster, &comp.cells)
+                        middle(&raster, layer, i)
                     } else {
                         Vec2::ZERO // Replaced by the space below.
                     },
@@ -743,7 +870,7 @@ pub fn find_cups(meshes: &[Mesh], layer_height: f32) -> Vec<Cup> {
                 peak: 0,
             });
             for &b in &comp.below {
-                let old = root(&mut up, prev[b as usize - 1]);
+                let old = root(&mut up, prev[b as usize]);
                 let new = root(&mut up, id);
                 if old != new {
                     up[new] = old;
@@ -763,7 +890,7 @@ pub fn find_cups(meshes: &[Mesh], layer_height: f32) -> Vec<Cup> {
         for (comp, &id) in layer.comps.iter().zip(&cur) {
             let s = &mut spaces[root(&mut up, id)];
             if !s.open {
-                s.peak = s.peak.max(comp.cells.len());
+                s.peak = s.peak.max(comp.count);
             }
         }
         prev = cur;
@@ -788,8 +915,12 @@ pub fn find_cups(meshes: &[Mesh], layer_height: f32) -> Vec<Cup> {
 
 /// Re-slices part plus supports and checks islands, minima, collisions and load.
 pub fn validate(part: &Mesh, set: &SupportSet, supports: &Supports) -> Report {
-    let p = &set.params;
-    let bvh = Bvh::new(part);
+    validate_on(&Surface::new(part), set, supports)
+}
+
+/// [`validate`] on a prepared part.
+pub fn validate_on(on: &Surface, set: &SupportSet, supports: &Supports) -> Report {
+    let (p, part, bvh) = (&set.params, on.part, &on.bvh);
     let unrouted: Vec<u32> = supports.unrouted.iter().map(|u| u.id).collect();
     let held: Vec<Anchor> = set
         .anchors
@@ -809,19 +940,18 @@ pub fn validate(part: &Mesh, set: &SupportSet, supports: &Supports) -> Report {
         let only = std::slice::from_ref(&supports.mesh);
         if let Some(raster) = Raster::new(only, p.cell_mm.max(0.1), p.layer_height_mm) {
             raster.for_each_layer(only, |layer| {
-                let cells: usize = layer.comps.iter().map(|c| c.cells.len()).sum();
+                let cells: usize = layer.comps.iter().map(|c| c.count).sum();
                 report.support_volume_mm3 += cells as f32 * raster.cell_area() * raster.lh;
             });
         }
     }
-    report.unsupported_minima = detect::local_minima(part, &bvh)
-        .into_iter()
+    report.unsupported_minima = (on.minima.iter())
         .map(|m| m.pos)
         .filter(|m| !held.iter().any(|a| a.pos.distance(*m) <= 0.5))
         .collect();
     report.collisions = supports
         .struts
-        .iter()
+        .par_iter()
         .filter(|s| {
             // A landing strut may touch at its lower end only.
             let b = if s.lands { s.a.lerp(s.b, 0.5) } else { s.b };

@@ -1,12 +1,16 @@
 //! Triangle queries (BVH) and the closed solids supports are built from.
 
+use std::cell::Cell;
+
 use glam::{Vec2, Vec3};
+use rayon::prelude::*;
 
 use crate::mesh::{Aabb, Mesh};
 
 struct Node {
     bb: Aabb,
-    /// Leaf: `start..start+len` into `tris`. Inner: `len == 0`, children at `start`, `start + 1`.
+    /// Leaf: `start..start+len` into `tris`. Inner: `len == 0`, children right
+    /// after this node and at `start`.
     start: u32,
     len: u32,
 }
@@ -17,10 +21,10 @@ pub struct Bvh {
     tris: Vec<[Vec3; 3]>,
 }
 
-fn bb_of(t: &[[Vec3; 3]]) -> Aabb {
+fn bb_of<'a>(t: impl IntoIterator<Item = &'a [Vec3; 3]>) -> Aabb {
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::splat(f32::NEG_INFINITY);
-    for v in t.iter().flatten() {
+    for v in t.into_iter().flatten() {
         min = min.min(*v);
         max = max.max(*v);
     }
@@ -32,53 +36,82 @@ pub fn normal(t: &[Vec3; 3]) -> Vec3 {
     (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero()
 }
 
+/// Subtree over the triangles in `order`, given as (corner sum, index), which
+/// start at `start` in the whole list; root first.
+fn split(tris: &[[Vec3; 3]], order: &mut [(Vec3, u32)], start: u32) -> Vec<Node> {
+    let len = order.len();
+    let bb = bb_of(order.iter().map(|o| &tris[o.1 as usize]));
+    let mut nodes = vec![Node {
+        bb,
+        start,
+        len: len as u32,
+    }];
+    if len <= 8 {
+        return nodes;
+    }
+    let size = bb.size();
+    let axis = if size.x >= size.y && size.x >= size.z {
+        0
+    } else if size.y >= size.z {
+        1
+    } else {
+        2
+    };
+    // Both sorts are stable, so the tree does not depend on the thread count.
+    let big = len > 4096;
+    if big {
+        order.par_sort_by(|a, b| a.0[axis].total_cmp(&b.0[axis]));
+    } else {
+        order.sort_by(|a, b| a.0[axis].total_cmp(&b.0[axis]));
+    }
+    let half = len / 2;
+    let (lo, hi) = order.split_at_mut(half);
+    let mid = start + half as u32;
+    let (lo, hi) = if big {
+        rayon::join(|| split(tris, lo, start), || split(tris, hi, mid))
+    } else {
+        (split(tris, lo, start), split(tris, hi, mid))
+    };
+    let second = 1 + lo.len() as u32;
+    (nodes[0].start, nodes[0].len) = (second, 0);
+    for (at, side) in [(1, lo), (second, hi)] {
+        nodes.extend(side.into_iter().map(|mut n| {
+            if n.len == 0 {
+                n.start += at;
+            }
+            n
+        }));
+    }
+    nodes
+}
+
+/// False when the capsule `a`-`b` of radius `r` surely misses the box.
+fn near_box(a: Vec3, b: Vec3, r: f32, bb: &Aabb) -> bool {
+    // Separating axes of the segment and the grown box; the margin covers rounding.
+    let e = bb.size() * 0.5 + Vec3::splat(r + 1e-3);
+    let m = (a + b) * 0.5 - bb.center();
+    let d = (b - a) * 0.5;
+    let ad = d.abs();
+    let across = Vec3::new(
+        e.y * ad.z + e.z * ad.y,
+        e.x * ad.z + e.z * ad.x,
+        e.x * ad.y + e.y * ad.x,
+    );
+    m.abs().cmple(e + ad).all() && m.cross(d).abs().cmple(across + Vec3::splat(1e-3)).all()
+}
+
 impl Bvh {
     pub fn new(mesh: &Mesh) -> Bvh {
-        let mut tris: Vec<[Vec3; 3]> = mesh
+        let tris: Vec<[Vec3; 3]> = mesh
             .triangles
             .iter()
             .map(|t| t.map(|i| mesh.vertices[i as usize]))
             .collect();
-        let mut nodes = vec![Node {
-            bb: bb_of(&tris),
-            start: 0,
-            len: tris.len() as u32,
-        }];
-        let mut todo = vec![0usize];
-        while let Some(n) = todo.pop() {
-            let (start, len) = (nodes[n].start as usize, nodes[n].len as usize);
-            if len <= 8 {
-                continue;
-            }
-            let size = nodes[n].bb.size();
-            let axis = if size.x >= size.y && size.x >= size.z {
-                0
-            } else if size.y >= size.z {
-                1
-            } else {
-                2
-            };
-            let slice = &mut tris[start..start + len];
-            slice.sort_by(|a, b| {
-                let c = |t: &[Vec3; 3]| t[0][axis] + t[1][axis] + t[2][axis];
-                c(a).total_cmp(&c(b))
-            });
-            let half = len / 2;
-            let child = nodes.len();
-            nodes.push(Node {
-                bb: bb_of(&tris[start..start + half]),
-                start: start as u32,
-                len: half as u32,
-            });
-            nodes.push(Node {
-                bb: bb_of(&tris[start + half..start + len]),
-                start: (start + half) as u32,
-                len: (len - half) as u32,
-            });
-            nodes[n].start = child as u32;
-            nodes[n].len = 0;
-            todo.extend([child, child + 1]);
-        }
+        let mut order: Vec<(Vec3, u32)> = (tris.iter().zip(0..))
+            .map(|(t, i)| (t[0] + t[1] + t[2], i))
+            .collect();
+        let nodes = split(&tris, &mut order, 0);
+        let tris = order.iter().map(|o| tris[o.1 as usize]).collect();
         Bvh { nodes, tris }
     }
 
@@ -87,14 +120,19 @@ impl Bvh {
         if self.tris.is_empty() {
             return false;
         }
-        let mut stack = vec![0usize];
-        while let Some(n) = stack.pop() {
-            let n = &self.nodes[n];
+        // Halving a `u32` count goes at most 32 levels deep.
+        let (mut stack, mut top) = ([0u32; 34], 1);
+        while top > 0 {
+            top -= 1;
+            let i = stack[top];
+            let n = &self.nodes[i as usize];
             if !test(&n.bb) {
                 continue;
             }
             if n.len == 0 {
-                stack.extend([n.start as usize, n.start as usize + 1]);
+                stack[top] = i + 1;
+                stack[top + 1] = n.start;
+                top += 2;
             } else {
                 for t in &self.tris[n.start as usize..(n.start + n.len) as usize] {
                     if f(t) {
@@ -108,26 +146,24 @@ impl Bvh {
 
     /// True when a capsule (segment `a`-`b`, radius `r`) touches the surface.
     pub fn capsule_hits(&self, a: Vec3, b: Vec3, r: f32) -> bool {
-        let lo = a.min(b) - Vec3::splat(r);
-        let hi = a.max(b) + Vec3::splat(r);
         self.walk(
-            |bb| bb.min.cmple(hi).all() && bb.max.cmpge(lo).all(),
-            |t| seg_tri_dist(a, b, t) < r,
+            |bb| near_box(a, b, r, bb),
+            |t| near_box(a, b, r, &bb_of([t])) && seg_tri_dist(a, b, t) < r,
         )
     }
 
     /// Closest surface point within `max`, with the face normal.
     pub fn closest(&self, p: Vec3, max: f32) -> Option<(Vec3, Vec3)> {
         let mut best: Option<(f32, Vec3, Vec3)> = None;
-        let lo = p - Vec3::splat(max);
-        let hi = p + Vec3::splat(max);
+        let reach = Cell::new(max);
         self.walk(
-            |bb| bb.min.cmple(hi).all() && bb.max.cmpge(lo).all(),
+            |bb| p.distance(p.clamp(bb.min, bb.max)) <= reach.get() + 1e-3,
             |t| {
                 let q = closest_on_tri(p, t);
                 let d = q.distance(p);
                 if d <= max && best.is_none_or(|b| d < b.0) {
                     best = Some((d, q, normal(t)));
+                    reach.set(d);
                 }
                 false
             },
@@ -135,13 +171,19 @@ impl Bvh {
         best.map(|b| (b.1, b.2))
     }
 
-    /// All hits of the vertical line through `(x, y)`: `(z, face normal)`, sorted by z.
-    pub fn vertical_hits(&self, x: f32, y: f32) -> Vec<(f32, Vec3)> {
+    /// Calls `f(z, triangle, area sign)` for every triangle the vertical line
+    /// through `(x, y)` crosses, leaving out what lies below `above`.
+    fn crossings(&self, x: f32, y: f32, above: f32, mut f: impl FnMut(f32, &[Vec3; 3], f32)) {
         // Nudge off shared edges/vertices so each crossing counts once.
         let p = Vec2::new(x + 1.3e-5, y + 0.7e-5);
-        let mut hits = Vec::new();
         self.walk(
-            |bb| bb.min.x <= p.x && bb.max.x >= p.x && bb.min.y <= p.y && bb.max.y >= p.y,
+            |bb| {
+                bb.min.x <= p.x
+                    && bb.max.x >= p.x
+                    && bb.min.y <= p.y
+                    && bb.max.y >= p.y
+                    && bb.max.z >= above
+            },
             |t| {
                 let [a, b, c] = t.map(|v| v.truncate());
                 let area = (b - a).perp_dot(c - a);
@@ -150,12 +192,18 @@ impl Bvh {
                     let v = (c - p).perp_dot(a - p) / area;
                     let w = 1.0 - u - v;
                     if u >= 0.0 && v >= 0.0 && w >= 0.0 {
-                        hits.push((u * t[0].z + v * t[1].z + w * t[2].z, normal(t)));
+                        f(u * t[0].z + v * t[1].z + w * t[2].z, t, area);
                     }
                 }
                 false
             },
         );
+    }
+
+    /// All hits of the vertical line through `(x, y)`: `(z, face normal)`, sorted by z.
+    pub fn vertical_hits(&self, x: f32, y: f32) -> Vec<(f32, Vec3)> {
+        let mut hits = Vec::new();
+        self.crossings(x, y, f32::NEG_INFINITY, |z, t, _| hits.push((z, normal(t))));
         hits.sort_by(|a, b| a.0.total_cmp(&b.0));
         hits
     }
@@ -163,11 +211,12 @@ impl Bvh {
     /// Non-zero-winding inside test (same rule as the slicer).
     pub fn inside(&self, p: Vec3) -> bool {
         let mut w = 0i32;
-        for (z, n) in self.vertical_hits(p.x, p.y) {
+        // The margin covers rounding of the interpolated height.
+        self.crossings(p.x, p.y, p.z - 1e-3, |z, _, area| {
             if z > p.z {
-                w += if n.z > 0.0 { 1 } else { -1 };
+                w += if area > 0.0 { 1 } else { -1 };
             }
-        }
+        });
         w != 0
     }
 }
@@ -393,5 +442,46 @@ mod tests {
         let mut b = Mesh::default();
         base_plate(&mut b, &[Vec2::ZERO, Vec2::new(5.0, 0.0)], 2.0, 1.0, 45.0);
         assert!(volume(&b) > 20.0);
+    }
+
+    /// Skipping boxes must never change an answer.
+    #[test]
+    fn queries_match_brute_force() {
+        let mesh = crate::mesh::primitives::uv_sphere(5.0, 48, 24);
+        let bvh = Bvh::new(&mesh);
+        let tris: Vec<[Vec3; 3]> = (mesh.triangles.iter())
+            .map(|t| t.map(|i| mesh.vertices[i as usize]))
+            .collect();
+        // Fixed pseudo-random points in a box around the sphere.
+        let mut seed = 7u32;
+        let mut point = || {
+            Vec3::from_array([0; 3].map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / (1 << 24) as f32 * 14.0 - 7.0
+            }))
+        };
+        let (mut hits, mut inside) = (0, 0);
+        for i in 0..3000 {
+            let (a, b, r) = (point(), point(), 0.1 + (i % 5) as f32 * 0.3);
+            let b = if i % 3 == 0 { a.with_z(-7.0) } else { b };
+            let hit = tris.iter().any(|t| seg_tri_dist(a, b, t) < r);
+            assert_eq!(bvh.capsule_hits(a, b, r), hit, "{a} {b} {r}");
+            let near = tris
+                .iter()
+                .map(|t| closest_on_tri(a, t).distance(a))
+                .fold(f32::MAX, f32::min);
+            let found = bvh.closest(a, 2.0).map(|q| q.0.distance(a));
+            assert_eq!(found, (near <= 2.0).then_some(near), "{a}");
+            let winding: i32 = (bvh.vertical_hits(a.x, a.y).iter())
+                .filter(|h| h.0 > a.z)
+                .map(|h| if h.1.z > 0.0 { 1 } else { -1 })
+                .sum();
+            assert_eq!(bvh.inside(a), winding != 0, "{a}");
+            (hits, inside) = (hits + i32::from(hit), inside + i32::from(winding != 0));
+        }
+        assert!(
+            (300..2700).contains(&hits) && inside > 300,
+            "{hits} {inside}"
+        );
     }
 }

@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use glam::{Vec2, Vec3};
+use rayon::prelude::*;
 
 use super::geom::{Bvh, append, base_plate, frustum, hull};
 use super::{Anchor, Cross, Mode, SupportParams, Supports, Unrouted};
@@ -109,6 +110,16 @@ impl Router<'_> {
                 s.tight(q, end, r)
             }
         };
+        let knees: Vec<Vec3> = [1.5f32, 3.0, 5.0, 8.0, 12.0]
+            .into_iter()
+            .flat_map(|dist| {
+                (0..16).map(move |i| {
+                    let o = Vec2::from_angle(std::f32::consts::TAU * i as f32 / 16.0) * dist;
+                    from + o.extend(-dist)
+                })
+            })
+            .filter(|knee| knee.z > base)
+            .collect();
         for clear in [true, false] {
             if down(self, from, clear) {
                 let end = Vec3::new(from.x, from.y, base);
@@ -116,25 +127,21 @@ impl Router<'_> {
                 self.foot(end);
                 return true;
             }
-            for dist in [1.5f32, 3.0, 5.0, 8.0, 12.0] {
-                for i in 0..16 {
-                    let o = Vec2::from_angle(std::f32::consts::TAU * i as f32 / 16.0) * dist;
-                    let knee = from + o.extend(-dist);
-                    let ok = knee.z > base
-                        && if clear {
-                            self.clear(from, knee, r)
-                        } else {
-                            self.tight(from, knee, r)
-                        };
-                    if ok && down(self, knee, clear) {
-                        let end = Vec3::new(knee.x, knee.y, base);
-                        self.push(from, knee, r);
-                        self.push(knee, end, r);
-                        self.joints.push((knee, r));
-                        self.foot(end);
-                        return true;
-                    }
-                }
+            let knee = knees.par_iter().with_min_len(4).find_first(|&&knee| {
+                let ok = if clear {
+                    self.clear(from, knee, r)
+                } else {
+                    self.tight(from, knee, r)
+                };
+                ok && down(self, knee, clear)
+            });
+            if let Some(&knee) = knee {
+                let end = Vec3::new(knee.x, knee.y, base);
+                self.push(from, knee, r);
+                self.push(knee, end, r);
+                self.joints.push((knee, r));
+                self.foot(end);
+                return true;
             }
         }
         if self.p.allow_part_landing {
@@ -210,35 +217,36 @@ impl Router<'_> {
                 }
                 options.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
             }
-            let mut merged = false;
-            for (_, j, m) in options {
-                let r = (nodes[i].r.powi(2) + nodes[j].r.powi(2))
+            let wide = |j: usize| {
+                (nodes[i].r.powi(2) + nodes[j].r.powi(2))
                     .sqrt()
-                    .min(2.0 * r0);
-                let (b, ra, rb) = (nodes[j].p, nodes[i].r, nodes[j].r);
-                let base = self.base();
-                if self.clear(a, m, ra)
-                    && self.clear(b, m, rb)
-                    && self.clear(m, Vec3::new(m.x, m.y, base), r)
-                {
-                    self.push(a, m, ra);
-                    self.push(b, m, rb);
-                    self.joints.push((m, r));
-                    nodes[j].live = false;
-                    let mut ids = nodes[i].ids.clone();
-                    ids.extend_from_slice(&nodes[j].ids);
-                    nodes.push(Node {
-                        p: m,
-                        r,
-                        ids,
-                        live: true,
-                    });
-                    queue.insert(order(nodes.last().expect("pushed"), nodes.len() - 1));
-                    merged = true;
-                    break;
-                }
-            }
-            if !merged && !self.drop_to_plate(a, nodes[i].r) {
+                    .min(2.0 * r0)
+            };
+            let base = self.base();
+            let pick = options
+                .par_iter()
+                .with_min_len(4)
+                .find_first(|&&(_, j, m)| {
+                    self.clear(a, m, nodes[i].r)
+                        && self.clear(nodes[j].p, m, nodes[j].r)
+                        && self.clear(m, Vec3::new(m.x, m.y, base), wide(j))
+                });
+            if let Some(&(_, j, m)) = pick {
+                let r = wide(j);
+                self.push(a, m, nodes[i].r);
+                self.push(nodes[j].p, m, nodes[j].r);
+                self.joints.push((m, r));
+                nodes[j].live = false;
+                let mut ids = nodes[i].ids.clone();
+                ids.extend_from_slice(&nodes[j].ids);
+                nodes.push(Node {
+                    p: m,
+                    r,
+                    ids,
+                    live: true,
+                });
+                queue.insert(order(nodes.last().expect("pushed"), nodes.len() - 1));
+            } else if !self.drop_to_plate(a, nodes[i].r) {
                 failed.extend_from_slice(&nodes[i].ids);
             }
         }
@@ -433,7 +441,9 @@ impl Router<'_> {
                 }
             }
         }
-        edges.retain(|&(a, b)| self.clear(pos(a), pos(b), r));
+        edges = (edges.into_par_iter())
+            .filter(|&(a, b)| self.clear(pos(a), pos(b), r))
+            .collect();
         let needed: Vec<[i32; 3]> = tips.iter().map(|t| t.2).collect();
         // Simplify: drop interior members low down, but never disconnect a tip.
         if p.simplify_level >= 2 {
@@ -552,8 +562,9 @@ pub(super) fn build(bvh: &Bvh, anchors: &[Anchor], p: &SupportParams) -> Support
 
     let mut order: Vec<&Anchor> = anchors.iter().collect();
     order.sort_by_key(|a| a.id);
-    for a in order {
-        let Some((start, end)) = router.head(a) else {
+    let fits: Vec<_> = order.par_iter().map(|a| router.head(a)).collect();
+    for (a, fit) in order.into_iter().zip(fits) {
+        let Some((start, end)) = fit else {
             unrouted.push(Unrouted {
                 id: a.id,
                 pos: a.pos,

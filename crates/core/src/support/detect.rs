@@ -1,14 +1,18 @@
 //! Slice-driven detection: raster layers, connected components, islands,
 //! local minima and down-facing surface samples.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use glam::{Vec2, Vec3};
 use rayon::prelude::*;
 
+use super::Near;
 use super::geom::{Bvh, normal};
 use crate::mesh::Mesh;
-use crate::slice::{SliceGrid, cpu::rasterize_layer, geometry::cross_section};
+use crate::slice::{
+    SliceGrid,
+    geometry::{Segment, triangle_cross_section},
+};
 
 /// Raster over the XY extent of the meshes.
 pub struct Raster {
@@ -18,17 +22,58 @@ pub struct Raster {
 }
 
 /// One 8-connected region of a layer.
+#[derive(Clone, Default)]
 pub struct Comp {
-    pub cells: Vec<u32>,
-    /// Labels (index + 1) of the previous layer's components it overlaps.
+    /// Number of cells.
+    pub count: usize,
+    /// Indices of the previous layer's components it overlaps, ascending.
     pub below: Vec<u32>,
 }
 
-/// One layer: `labels[cell]` is 0 for empty, else `comps` index + 1.
+/// Filled cells `start..end` within one row.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Span {
+    start: u32,
+    end: u32,
+    /// Index into [`LayerComps::comps`].
+    comp: u32,
+}
+
+/// One layer, kept as spans: parts have far fewer edges than cells.
 pub struct LayerComps {
     pub k: u32,
-    pub labels: Vec<u32>,
+    /// In scan order.
+    spans: Vec<Span>,
     pub comps: Vec<Comp>,
+}
+
+impl LayerComps {
+    /// Cells of component `i` in scan order.
+    pub fn cells(&self, i: usize) -> impl Iterator<Item = u32> + '_ {
+        (self.spans.iter())
+            .filter(move |s| s.comp as usize == i)
+            .flat_map(|s| s.start..s.end)
+    }
+
+    /// Fills in `below` from the layer underneath.
+    fn link(&mut self, under: &[Span]) {
+        let mut first = 0;
+        for s in &self.spans {
+            while first < under.len() && under[first].end <= s.start {
+                first += 1;
+            }
+            let below = &mut self.comps[s.comp as usize].below;
+            for u in under[first..].iter().take_while(|u| u.start < s.end) {
+                if below.last() != Some(&u.comp) {
+                    below.push(u.comp);
+                }
+            }
+        }
+        for c in &mut self.comps {
+            c.below.sort_unstable();
+            c.below.dedup();
+        }
+    }
 }
 
 impl Raster {
@@ -86,15 +131,15 @@ impl Raster {
         row * self.grid.width + col
     }
 
-    /// Cells within `radius` cells (square) of `c`.
-    pub fn around(&self, c: u32, radius: i64) -> impl Iterator<Item = u32> + '_ {
-        let (w, h) = (self.grid.width as i64, self.grid.height as i64);
-        let (x, y) = (c as i64 % w, c as i64 / w);
-        (-radius..=radius).flat_map(move |dy| {
-            (-radius..=radius).filter_map(move |dx| {
-                let (nx, ny) = (x + dx, y + dy);
-                (nx >= 0 && ny >= 0 && nx < w && ny < h).then(|| (ny * w + nx) as u32)
-            })
+    /// Component of the first filled cell within `radius` cells (square) of `c`.
+    pub fn near(&self, layer: &LayerComps, c: u32, radius: u32) -> Option<usize> {
+        let (w, h) = (self.grid.width, self.grid.height);
+        let (x, y) = (c % w, c / w);
+        let (left, right) = (x.saturating_sub(radius), (x + radius).min(w - 1));
+        (y.saturating_sub(radius)..=(y + radius).min(h - 1)).find_map(|row| {
+            let i = layer.spans.partition_point(|s| s.end <= row * w + left);
+            let s = layer.spans.get(i)?;
+            (s.start <= row * w + right).then_some(s.comp as usize)
         })
     }
 
@@ -110,124 +155,235 @@ impl Raster {
     }
 
     fn walk(&self, meshes: &[Mesh], empty: bool, mut f: impl FnMut(&LayerComps)) {
+        // Triangles by lowest point. Each block of layers looks only at those it cuts.
+        let centre = self.centre.extend(0.0);
+        let mut tris: Vec<(f32, f32, [Vec3; 3])> = meshes
+            .par_iter()
+            .flat_map(|m| {
+                m.triangles.par_iter().map(|t| {
+                    let [a, b, c] = t.map(|i| m.vertices[i as usize] - centre);
+                    (a.z.min(b.z).min(c.z), a.z.max(b.z).max(c.z), [a, b, c])
+                })
+            })
+            .collect();
         let top = meshes
             .iter()
             .filter_map(Mesh::bounds)
             .map(|b| b.max.z)
             .fold(0.0f32, f32::max);
+        tris.par_sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         let count = (top / self.lh).ceil().max(0.0) as u32;
-        let shifted: Vec<Mesh> = meshes
-            .iter()
-            .map(|m| {
-                Mesh::new(
-                    m.vertices
-                        .iter()
-                        .map(|v| *v - self.centre.extend(0.0))
-                        .collect(),
-                    m.triangles.clone(),
-                )
-            })
-            .collect();
-        let size = (self.grid.width * self.grid.height) as usize;
-        let mut prev = vec![0u32; size];
-        let ks: Vec<u32> = (0..count).collect();
-        for chunk in ks.chunks(32) {
-            let layers: Vec<LayerComps> = chunk
-                .par_iter()
+        let z_of = |k: u32| (k as f32 + 0.5) * self.lh;
+
+        const BLOCK: u32 = 16;
+        let blocks: Vec<u32> = (0..count).step_by(BLOCK as usize).collect();
+        let mut prev: Vec<Span> = Vec::new();
+        let (mut next, mut cut) = (0, Vec::<u32>::new());
+        for group in blocks.chunks(2 * rayon::current_num_threads().max(4)) {
+            let active: Vec<Vec<u32>> = group
+                .iter()
                 .map(|&k| {
-                    let mut grey = vec![0u8; size];
-                    let segs = cross_section(&shifted, (k as f32 + 0.5) * self.lh);
-                    if !segs.is_empty() {
-                        rasterize_layer(&segs, &self.grid, 1, &mut grey);
+                    let (lo, hi) = (z_of(k), z_of((k + BLOCK).min(count) - 1));
+                    cut.retain(|&t| tris[t as usize].1 >= lo);
+                    while next < tris.len() && tris[next].0 < hi {
+                        if tris[next].1 >= lo {
+                            cut.push(next as u32);
+                        }
+                        next += 1;
                     }
-                    if empty {
-                        grey.iter_mut().for_each(|g| *g = !*g);
-                    }
-                    self.label(k, &grey, !empty)
+                    cut.clone()
                 })
                 .collect();
-            for mut layer in layers {
-                for comp in &mut layer.comps {
-                    for &c in &comp.cells {
-                        let p = prev[c as usize];
-                        if p != 0 && comp.below.last() != Some(&p) {
-                            comp.below.push(p);
+            let mut layers: Vec<LayerComps> = group
+                .par_iter()
+                .zip(active)
+                .flat_map_iter(|(&k, cut)| {
+                    let mut layers: Vec<LayerComps> = Vec::with_capacity(BLOCK as usize);
+                    for k in k..(k + BLOCK).min(count) {
+                        let z = z_of(k);
+                        let segs = (cut.iter().map(|&t| &tris[t as usize]))
+                            .filter(|t| t.0 < z && t.1 >= z)
+                            .filter_map(|(_, _, [a, b, c])| triangle_cross_section(*a, *b, *c, z));
+                        let mut spans = self.fill(segs);
+                        if empty {
+                            spans = self.gaps(&spans);
                         }
+                        let mut layer = self.label(k, spans, !empty);
+                        if let Some(under) = layers.last() {
+                            layer.link(&under.spans);
+                        }
+                        layers.push(layer);
                     }
-                    comp.below.sort_unstable();
-                    comp.below.dedup();
+                    layers
+                })
+                .collect();
+            for i in 0..layers.len() {
+                // The other layers of a block are linked already.
+                if (i as u32).is_multiple_of(BLOCK) {
+                    let under = if i == 0 {
+                        std::mem::take(&mut prev)
+                    } else {
+                        std::mem::take(&mut layers[i - 1].spans)
+                    };
+                    layers[i].link(&under);
                 }
-                f(&layer);
-                prev = layer.labels;
+                f(&layers[i]);
+            }
+            prev = layers.pop().map(|l| l.spans).unwrap_or_default();
+        }
+    }
+
+    /// Cells at least half covered, as `start..end` in scan order. The same
+    /// cells as [`crate::slice::cpu::rasterize_layer`] without anti-aliasing.
+    fn fill(&self, segments: impl Iterator<Item = Segment>) -> Vec<(u32, u32)> {
+        let grid = &self.grid;
+        let mut hits: Vec<(u32, f32, i32)> = Vec::new();
+        for seg in segments {
+            let (a, b) = (grid.world_y_to_row(seg.y0), grid.world_y_to_row(seg.y1));
+            // One spare row on each side absorbs rounding; crosses_y decides.
+            let first = (a.min(b) - 1.0).floor().max(0.0) as u32;
+            let last = (a.max(b) + 2.0).ceil().clamp(0.0, grid.height as f32) as u32;
+            for row in first..last {
+                let y = grid.row_center_y(row) + grid.pitch_y * 0.5 - 0.5 * grid.pitch_y;
+                if seg.crosses_y(y) {
+                    let turn = if seg.upward() { 1 } else { -1 };
+                    hits.push((row, grid.world_x_to_col(seg.cross_x(y)), turn));
+                }
             }
         }
+        // Group by row; `ends[row]` is where the next hit of that row goes.
+        let mut ends = vec![0u32; grid.height as usize + 1];
+        hits.iter().for_each(|h| ends[h.0 as usize + 1] += 1);
+        (1..ends.len()).for_each(|i| ends[i] += ends[i - 1]);
+        let mut sorted = vec![(0.0f32, 0i32); hits.len()];
+        for (row, col, turn) in hits {
+            let at = &mut ends[row as usize];
+            sorted[*at as usize] = (col, turn);
+            *at += 1;
+        }
+
+        let right = grid.width as f32 - 0.5;
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        let mut done = 0;
+        for (row, &end) in (0..grid.height).zip(&ends) {
+            let line = &mut sorted[done..end as usize];
+            done = end as usize;
+            line.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            let row = row * grid.width;
+            let from = out.len();
+            let mut add = |start: u32, end: u32| match out[from..].last_mut() {
+                Some(s) if s.1 == row + start => s.1 = row + end,
+                _ if start < end => out.push((row + start, row + end)),
+                _ => {}
+            };
+            // A cell on an edge may be covered from several intervals.
+            let mut edge = (u32::MAX, 0.0f32);
+            let mut winding = 0;
+            for (i, &(col, turn)) in line.iter().enumerate() {
+                winding += turn;
+                let a = col.max(-0.5);
+                let b = line.get(i + 1).map_or(right, |h| h.0.min(right));
+                if winding == 0 || b <= a {
+                    continue;
+                }
+                let first = ((a - 0.5).floor() + 1.0).max(0.0) as u32;
+                let last = ((b + 0.5).ceil() - 1.0).clamp(0.0, right) as u32;
+                let part = |c: u32| {
+                    let c = c as f32;
+                    (b.min(c + 0.5) - a.max(c - 0.5)).max(0.0)
+                };
+                if edge.0 != first {
+                    if edge.1 >= 0.5 {
+                        add(edge.0, edge.0 + 1);
+                    }
+                    edge = (first, 0.0);
+                }
+                edge.1 += part(first);
+                if last > first {
+                    if edge.1 >= 0.5 {
+                        add(first, first + 1);
+                    }
+                    add(first + 1, last);
+                    edge = (last, part(last));
+                }
+            }
+            if edge.1 >= 0.5 {
+                add(edge.0, edge.0 + 1);
+            }
+        }
+        out
+    }
+
+    /// The cells between `spans`.
+    fn gaps(&self, spans: &[(u32, u32)]) -> Vec<(u32, u32)> {
+        let w = self.grid.width;
+        let (mut out, mut i) = (Vec::new(), 0);
+        for row in 0..self.grid.height {
+            let (mut from, end) = (row * w, (row + 1) * w);
+            while i < spans.len() && spans[i].0 < end {
+                if spans[i].0 > from {
+                    out.push((from, spans[i].0));
+                }
+                from = spans[i].1;
+                i += 1;
+            }
+            if from < end {
+                out.push((from, end));
+            }
+        }
+        out
     }
 
     /// Connected components, numbered in scan order; `below` is left empty.
     /// Solid joins over corners (`diagonal`), so gaps must not.
-    fn label(&self, k: u32, mask: &[u8], diagonal: bool) -> LayerComps {
-        let reach = usize::from(diagonal);
-        fn root(set: &mut [usize], mut i: usize) -> usize {
-            while set[i] != i {
-                set[i] = set[set[i]];
-                i = set[i];
+    fn label(&self, k: u32, runs: Vec<(u32, u32)>, diagonal: bool) -> LayerComps {
+        let reach = u32::from(diagonal);
+        fn root(set: &mut [u32], mut i: u32) -> u32 {
+            while set[i as usize] != i {
+                set[i as usize] = set[set[i as usize] as usize];
+                i = set[i as usize];
             }
             i
         }
-        let width = self.grid.width as usize;
-        // Filled runs `start..end` (cell indices), joined when they touch the row above.
-        let mut runs: Vec<(usize, usize)> = Vec::new();
-        let mut set: Vec<usize> = Vec::new();
-        let (mut above, mut row_start) = (0, 0);
-        for (y, row) in mask.chunks(width).enumerate() {
-            let mut x = 0;
-            while x < width {
-                if row[x] == 0 {
-                    x += 1;
-                    continue;
-                }
-                let from = x;
-                while x < width && row[x] != 0 {
-                    x += 1;
-                }
-                let (start, end) = (y * width + from, y * width + x);
-                let id = runs.len();
-                runs.push((start, end));
-                set.push(id);
-                // Skip runs above that end before this one.
-                while above < row_start && runs[above].1 + width + reach <= start {
-                    above += 1;
-                }
-                let mut a = above;
-                while a < row_start && runs[a].0 + width < end + reach {
-                    let (p, q) = (root(&mut set, a), root(&mut set, id));
-                    // The lowest index wins, which keeps scan order.
-                    set[p.max(q)] = p.min(q);
-                    a += 1;
-                }
+        let width = self.grid.width;
+        // Runs are joined when they touch one in the row above.
+        let mut set: Vec<u32> = (0..runs.len() as u32).collect();
+        let (mut above, mut row_start, mut row) = (0, 0, 0);
+        for (id, &(start, end)) in runs.iter().enumerate() {
+            if start / width != row {
+                // After an empty row nothing above can touch.
+                above = if start / width == row + 1 {
+                    row_start
+                } else {
+                    id
+                };
+                (row_start, row) = (id, start / width);
             }
-            above = row_start;
-            row_start = runs.len();
+            while above < row_start && runs[above].1 + width + reach <= start {
+                above += 1;
+            }
+            let mut a = above;
+            while a < row_start && runs[a].0 + width < end + reach {
+                let (p, q) = (root(&mut set, a as u32), root(&mut set, id as u32));
+                // The lowest index wins, which keeps scan order.
+                set[p.max(q) as usize] = p.min(q);
+                a += 1;
+            }
         }
-        let mut labels = vec![0u32; mask.len()];
         let mut comps: Vec<Comp> = Vec::new();
-        let mut id_of = vec![0u32; runs.len()];
+        let mut spans: Vec<Span> = Vec::with_capacity(runs.len());
         for (i, &(start, end)) in runs.iter().enumerate() {
-            let r = root(&mut set, i);
-            if r == i {
-                comps.push(Comp {
-                    cells: Vec::new(),
-                    below: Vec::new(),
-                });
-                id_of[i] = comps.len() as u32;
-            }
-            let id = id_of[r];
-            labels[start..end].fill(id);
-            comps[id as usize - 1]
-                .cells
-                .extend(start as u32..end as u32);
+            let r = root(&mut set, i as u32) as usize;
+            let comp = if r == i {
+                comps.push(Comp::default());
+                comps.len() as u32 - 1
+            } else {
+                spans[r].comp
+            };
+            comps[comp as usize].count += (end - start) as usize;
+            spans.push(Span { start, end, comp });
         }
-        LayerComps { k, labels, comps }
+        LayerComps { k, spans, comps }
     }
 }
 
@@ -256,7 +412,7 @@ fn by_zyx(a: &Vec3, b: &Vec3) -> std::cmp::Ordering {
 }
 
 /// Down-facing, not on the plate and not buried in another shell.
-fn exposed(bvh: &Bvh, p: Vec3, n: Vec3) -> bool {
+pub fn exposed(bvh: &Bvh, p: Vec3, n: Vec3) -> bool {
     p.z > 0.1 && !bvh.inside(p + n * 0.02)
 }
 
@@ -271,25 +427,42 @@ pub struct Minimum {
 
 /// Lowest points: welded vertex patches whose neighbours are all higher.
 pub fn local_minima(mesh: &Mesh, bvh: &Bvh) -> Vec<Minimum> {
-    let mut ids: BTreeMap<[i32; 3], usize> = BTreeMap::new();
+    // Weld by position; `ids` maps mesh vertices to welded ones.
+    let mut welded: HashMap<[i32; 3], u32> = HashMap::with_capacity(mesh.vertices.len());
+    let mut ids = vec![u32::MAX; mesh.vertices.len()];
     let mut pos = Vec::new();
     let mut normals: Vec<Vec3> = Vec::new();
-    let mut edges: Vec<Vec<usize>> = Vec::new();
+    let mut corners: Vec<[usize; 3]> = Vec::with_capacity(mesh.triangles.len());
     for t in &mesh.triangles {
         let v = t.map(|i| mesh.vertices[i as usize]);
         let n = (v[1] - v[0]).cross(v[2] - v[0]);
-        let w = v.map(|p| {
-            *ids.entry(key(p)).or_insert_with(|| {
-                pos.push(p);
-                normals.push(Vec3::ZERO);
-                edges.push(Vec::new());
-                pos.len() - 1
-            })
+        let w = t.map(|i| {
+            let id = &mut ids[i as usize];
+            if *id == u32::MAX {
+                let p = mesh.vertices[i as usize];
+                *id = *welded.entry(key(p)).or_insert_with(|| {
+                    pos.push(p);
+                    normals.push(Vec3::ZERO);
+                    pos.len() as u32 - 1
+                });
+            }
+            *id as usize
         });
+        w.iter().for_each(|&i| normals[i] += n);
+        corners.push(w);
+    }
+    // Neighbours of `i` are `edges[at[i]..at[i + 1]]`.
+    let mut at = vec![0usize; pos.len() + 1];
+    corners.iter().flatten().for_each(|&i| at[i + 1] += 2);
+    (1..at.len()).for_each(|i| at[i] += at[i - 1]);
+    let mut edges = vec![0u32; at[pos.len()]];
+    let mut fill = at.clone();
+    for w in &corners {
         for i in 0..3 {
-            normals[w[i]] += n;
-            edges[w[i]].push(w[(i + 1) % 3]);
-            edges[w[(i + 1) % 3]].push(w[i]);
+            for (a, b) in [(w[i], w[(i + 1) % 3]), (w[(i + 1) % 3], w[i])] {
+                edges[fill[a]] = b as u32;
+                fill[a] += 1;
+            }
         }
     }
     let mut seen = vec![false; pos.len()];
@@ -302,7 +475,8 @@ pub fn local_minima(mesh: &Mesh, bvh: &Bvh) -> Vec<Minimum> {
         let (mut patch, mut stack, mut min) = (vec![], vec![s], true);
         while let Some(i) = stack.pop() {
             patch.push(i);
-            for &j in &edges[i] {
+            for &j in &edges[at[i]..at[i + 1]] {
+                let j = j as usize;
                 let dz = pos[j].z - pos[s].z;
                 if dz < -1e-4 {
                     min = false;
@@ -343,84 +517,50 @@ pub fn local_minima(mesh: &Mesh, bvh: &Bvh) -> Vec<Minimum> {
 
 /// Candidate points on faces flatter than the critical angle, borders first,
 /// each group ordered by (z, y, x). Spacing is tighter around lowest points.
+/// Leaves out points closer to an anchor in `near` than their spacing, or than
+/// `spacing` if given. Some lie inside another shell: check with [`exposed`].
 pub fn overhang_samples(
     mesh: &Mesh,
-    bvh: &Bvh,
     p: &super::SupportParams,
     minima: &[Minimum],
+    near: &Near,
+    spacing: Option<f32>,
 ) -> Vec<Sample> {
+    type Edge = ([[i32; 3]; 2], [Vec3; 3]);
     let min_down = p.critical_angle_deg.to_radians().cos();
-    let tri = |t: &[u32; 3]| t.map(|i| mesh.vertices[i as usize]);
     let is_down = |n: Vec3| -n.z > min_down + 1e-4;
+    let edge = |v: &[Vec3; 3], i: usize| {
+        let mut k = [key(v[i]), key(v[(i + 1) % 3])];
+        k.sort_unstable();
+        k
+    };
+    let faces: Vec<([Vec3; 3], Vec3)> = (mesh.triangles.par_iter())
+        .map(|t| {
+            let v = t.map(|i| mesh.vertices[i as usize]);
+            (v, normal(&v))
+        })
+        .collect();
     // Edges of the down-facing region: used by exactly one down face.
-    let mut edges: BTreeMap<[[i32; 3]; 2], (u32, Vec3, Vec3, Vec3)> = BTreeMap::new();
-    let mut out = Vec::new();
-    for t in &mesh.triangles {
-        let v = tri(t);
-        let n = normal(&v);
-        if !is_down(n) {
-            continue;
-        }
-        for i in 0..3 {
-            let (a, b) = (v[i], v[(i + 1) % 3]);
-            let mut k = [key(a), key(b)];
-            k.sort_unstable();
-            edges.entry(k).or_insert((0, a, b, n)).0 += 1;
-        }
-        let longest = (v[1] - v[0])
-            .length()
-            .max((v[2] - v[1]).length())
-            .max((v[0] - v[2]).length());
-        let step = p.lowest_anchor_distance_mm / 4.0;
-        let m = ((longest / step).ceil() as usize).clamp(1, 512);
-        // Cell centroids of a barycentric subdivision.
-        for i in 0..m {
-            for j in 0..m - i {
-                for off in [1.0 / 3.0, 2.0 / 3.0] {
-                    if off > 0.5 && i + j + 1 >= m {
-                        continue;
-                    }
-                    let (u, w) = ((i as f32 + off) / m as f32, (j as f32 + off) / m as f32);
-                    let q = v[0] + (v[1] - v[0]) * u + (v[2] - v[0]) * w;
-                    out.push(Sample {
-                        pos: q,
-                        normal: n,
-                        spacing: 0.0,
-                        border: false,
-                    });
-                }
-            }
-        }
-    }
+    let mut edges: Vec<Edge> = (faces.par_iter())
+        .filter(|(_, n)| is_down(*n))
+        .flat_map_iter(|(v, n)| (0..3).map(move |i| (edge(v, i), [v[i], v[(i + 1) % 3], *n])))
+        .collect();
+    edges.par_sort_by_key(|e| e.0);
+    let edges: Vec<Edge> = (edges.chunk_by(|a, b| a.0 == b.0))
+        .filter(|same| same.len() == 1)
+        .map(|same| same[0])
+        .collect();
     // Where a curved surface merely passes the critical angle there is no edge.
-    for v in mesh.triangles.iter().map(tri) {
-        let n = normal(&v);
-        for i in 0..3 {
-            let mut k = [key(v[i]), key(v[(i + 1) % 3])];
-            k.sort_unstable();
-            if !is_down(n)
-                && let Some(e) = edges.get_mut(&k)
-                && e.3.dot(n) > SMOOTH_COS
-            {
-                e.0 += 1;
-            }
-        }
-    }
-    for (count, a, b, n) in edges.into_values() {
-        if count != 1 {
-            continue;
-        }
-        let m =
-            ((a.distance(b) / (p.border_anchor_distance_mm / 4.0)).ceil() as usize).clamp(1, 4096);
-        for i in 0..=m {
-            out.push(Sample {
-                pos: a.lerp(b, i as f32 / m as f32),
-                normal: n,
-                spacing: 0.0,
-                border: true,
-            });
-        }
-    }
+    let mut passed: Vec<usize> = (faces.par_iter())
+        .filter(|(_, n)| !is_down(*n))
+        .flat_map_iter(|(v, n)| (0..3).map(move |i| (edge(v, i), n)))
+        .filter_map(|(k, n)| {
+            let i = edges.binary_search_by_key(&k, |e| e.0).ok()?;
+            (edges[i].1[2].dot(*n) > SMOOTH_COS).then_some(i)
+        })
+        .collect();
+    passed.sort_unstable();
+
     let crit = p.critical_angle_deg;
     // Only the tip the print starts on is reinforced: it has little area to hold
     // on to. Elsewhere the load pass adds contacts where the peel force asks.
@@ -430,23 +570,159 @@ pub fn overhang_samples(
         .filter(|m| m.point && m.pos.z <= start)
         .map(|m| m.pos)
         .collect();
-    out.retain(|s| exposed(bvh, s.pos, s.normal));
-    for s in &mut out {
-        let tilt = (-s.normal.z).clamp(-1.0, 1.0).acos().to_degrees();
-        let base = if s.border {
+    // The free points of one face or edge.
+    let free = |points: &mut dyn Iterator<Item = Vec3>, normal: Vec3, border: bool| {
+        let tilt = (-normal.z).clamp(-1.0, 1.0).acos().to_degrees();
+        let base = if border {
             p.border_anchor_distance_mm
         } else {
             p.anchor_distance_mm
         };
-        let near_tip = tips
-            .iter()
-            .any(|t| t.distance(s.pos) <= p.reinforce_height_mm);
-        s.spacing = if near_tip {
-            p.lowest_anchor_distance_mm.min(base)
-        } else {
-            base * (1.0 + 0.5 * (tilt / crit).clamp(0.0, 1.0))
-        };
-    }
-    out.sort_by(|a, b| b.border.cmp(&a.border).then(by_zyx(&a.pos, &b.pos)));
+        let wide = base * (1.0 + 0.5 * (tilt / crit).clamp(0.0, 1.0));
+        // What blocks one point mostly blocks the next one too.
+        let mut last = Vec3::INFINITY;
+        let mut out = Vec::new();
+        for pos in points {
+            let near_tip = tips
+                .iter()
+                .any(|t| t.distance(pos) <= p.reinforce_height_mm);
+            let own = if near_tip {
+                p.lowest_anchor_distance_mm.min(base)
+            } else {
+                wide
+            };
+            let gap = spacing.unwrap_or(own);
+            if last.distance_squared(pos) < gap * gap {
+                continue;
+            }
+            if let Some(a) = near.blocker(pos, gap) {
+                last = a;
+                continue;
+            }
+            out.push(Sample {
+                pos,
+                normal,
+                spacing: own,
+                border,
+            });
+        }
+        out
+    };
+    let step = p.lowest_anchor_distance_mm / 4.0;
+    let mut out: Vec<Sample> = (faces.par_iter())
+        .filter(|(_, n)| is_down(*n))
+        .flat_map_iter(|&(v, n)| {
+            let longest = (v[1] - v[0])
+                .length()
+                .max((v[2] - v[1]).length())
+                .max((v[0] - v[2]).length());
+            let m = ((longest / step).ceil() as usize).clamp(1, 512);
+            // Cell centroids of a barycentric subdivision.
+            let mut points = (0..m)
+                .flat_map(|i| (0..m - i).map(move |j| (i, j)))
+                .flat_map(|(i, j)| {
+                    let halves = if i + j + 1 >= m { 1 } else { 2 };
+                    [1.0 / 3.0, 2.0 / 3.0]
+                        .into_iter()
+                        .take(halves)
+                        .map(move |off| (i as f32 + off, j as f32 + off))
+                })
+                .map(|(i, j)| {
+                    v[0] + (v[1] - v[0]) * (i / m as f32) + (v[2] - v[0]) * (j / m as f32)
+                });
+            free(&mut points, n, false)
+        })
+        .collect();
+    let borders: Vec<Sample> = (edges.par_iter().enumerate())
+        .filter(|(i, _)| passed.binary_search(i).is_err())
+        .flat_map_iter(|(_, &(_, [a, b, n]))| {
+            let step = p.border_anchor_distance_mm / 4.0;
+            let m = ((a.distance(b) / step).ceil() as usize).clamp(1, 4096);
+            free(
+                &mut (0..=m).map(|i| a.lerp(b, i as f32 / m as f32)),
+                n,
+                true,
+            )
+        })
+        .collect();
+    out.extend(borders);
+    out.par_sort_by(|a, b| b.border.cmp(&a.border).then(by_zyx(&a.pos, &b.pos)));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::slice::{cpu::rasterize_layer, geometry::cross_section};
+    use crate::support::geom::append;
+    use crate::{Transform, uv_sphere};
+
+    /// The span layers must hold the cells the pixel rasterizer fills, joined
+    /// and linked as a plain flood fill over pixels would.
+    #[test]
+    fn spans_match_the_pixel_raster() {
+        let turn = Transform::rotate(Vec3::new(0.3, 0.5, 0.8), 0.7);
+        let mut mesh = uv_sphere(3.0, 24, 12).transformed(&turn);
+        for (r, at) in [
+            (2.0, Vec3::new(2.5, 1.0, 1.0)),
+            (0.4, Vec3::new(-4.0, 3.0, 0.5)),
+            (0.12, Vec3::new(4.0, -3.0, 0.2)),
+        ] {
+            let ball = uv_sphere(r, 16, 8);
+            let moved = ball.vertices.iter().map(|v| *v + at).collect();
+            append(&mut mesh, &Mesh::new(moved, ball.triangles));
+        }
+        // A cavity, whose winding is reversed.
+        let mut hole = uv_sphere(1.5, 16, 8);
+        hole.triangles.iter_mut().for_each(|t| t.swap(1, 2));
+        append(&mut mesh, &hole);
+        mesh.vertices.iter_mut().for_each(|v| v.z += 3.3);
+
+        for (cell, empty) in [(0.05, false), (0.13, false), (0.05, true), (0.13, true)] {
+            let raster = Raster::new(std::slice::from_ref(&mesh), cell, 0.07).unwrap();
+            let centre = raster.centre.extend(0.0);
+            let moved = mesh.vertices.iter().map(|v| *v - centre).collect();
+            let shifted = [Mesh::new(moved, mesh.triangles.clone())];
+            let (w, h) = (raster.grid.width as usize, raster.grid.height as usize);
+            let mut prev = vec![0u32; w * h];
+            let mut seen = 0;
+            raster.walk(std::slice::from_ref(&mesh), empty, |layer| {
+                let mut grey = vec![0u8; w * h];
+                let segs = cross_section(&shifted, (layer.k as f32 + 0.5) * raster.lh);
+                rasterize_layer(&segs, &raster.grid, 1, &mut grey);
+                let mut labels = vec![0u32; w * h];
+                for (i, comp) in layer.comps.iter().enumerate() {
+                    let cells: Vec<usize> = layer.cells(i).map(|c| c as usize).collect();
+                    assert_eq!(cells.len(), comp.count);
+                    cells.iter().for_each(|&c| labels[c] = i as u32 + 1);
+                    let mut below: Vec<u32> = cells.iter().map(|&c| prev[c]).collect();
+                    below.sort_unstable();
+                    below.dedup();
+                    below.retain(|&b| b != 0);
+                    assert!(
+                        below.iter().eq(comp
+                            .below
+                            .iter()
+                            .map(|b| b + 1)
+                            .collect::<Vec<_>>()
+                            .iter())
+                    );
+                }
+                for c in 0..w * h {
+                    assert_eq!(labels[c] != 0, (grey[c] != 0) != empty, "layer {}", layer.k);
+                    // Touching cells share a component; corners count for solid only.
+                    let (x, y) = (c % w, c / w);
+                    for (dx, dy, joined) in [(1, 0, true), (0, 1, true), (1, 1, !empty)] {
+                        if joined && x + dx < w && y + dy < h {
+                            let n = labels[c + dx + dy * w];
+                            assert!(labels[c] == 0 || n == 0 || labels[c] == n);
+                        }
+                    }
+                }
+                prev = labels;
+                seen += 1;
+            });
+            assert!(seen > 80);
+        }
+    }
 }

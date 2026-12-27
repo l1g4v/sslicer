@@ -19,6 +19,7 @@ World space, mm, plate at Z=0. Pass the part already lifted (`lift(&mesh, params
 | `set.zones.push(Region)` | no-support zone (applies on next regenerate) |
 | `set.build(&part) -> Supports { mesh, struts, lattice, unrouted }` | geometry (closed shells, union by non-zero winding) |
 | `validate(&part, &set, &supports) -> Report` | islands, minima, collisions, weak layers, unrouted, union volume |
+| `Surface::new(&part)`, then `regenerate_on`, `build_on`, `validate_on` | the same three steps, preparing the part only once |
 
 `SupportSet` is serde (TOML/JSON); persist it, not the mesh.
 
@@ -38,7 +39,18 @@ CLI: `sslicer support model.stl -o out.stl [--preset light|medium|heavy] [--para
 | organic | 22 / 26 | 401 / 202 | 3 / 0 | 4 / 0 |
 
 Auto also has no collisions, weak layers or unrouted anchors on all five.
-210k triangles: 5.7 s end to end (release, 12 threads). Nothing has been printed.
+Nothing has been printed.
+
+## Speed
+`Project::generate_supports`, Medium, release build, i7-10750H (12 threads). Fixed cost is mostly
+sorting triangles; the rest grows with the outline length of all layers, not with their area.
+
+| Part | Triangles | Contacts | Time |
+|---|---|---|---|
+| cube 20 mm | 12 | 123 | 0.04 s |
+| chess rook 30x30x50 mm | 206k | 357 | 0.6 s |
+| flat machine part 127x100x9 mm | 371k | 2910 | 2.6 s |
+| detailed part 85x123x120 mm | 1.5M | 6272 | 4.7 s |
 
 ## Targets from SPEC 4.5
 - NOT met: contacts at most 80 % of baseline. Measured 108 % (sphere) and 118 % (organic). The
