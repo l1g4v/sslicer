@@ -159,7 +159,7 @@ pub struct App {
     pub project_path: Option<PathBuf>,
     /// Changed since then.
     unsaved: bool,
-    /// The window was asked to close with unsaved work.
+    /// The window was asked to close with unsaved work or a running job.
     ask_quit: bool,
     /// Save once no job runs, then close.
     pub quit_after_save: bool,
@@ -658,16 +658,19 @@ impl App {
         });
     }
 
-    /// Asks before the window closes over unsaved work.
+    /// Asks before the window closes over unsaved work or a running job.
     fn closing(&mut self, ctx: &Context) {
         // A running job goes first: its result belongs in the file.
         if self.quit_after_save && self.job.is_none() {
+            if self.project.items.is_empty() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close); // Nothing to save.
+            }
             self.save_project(ctx, false);
             self.quit_after_save = self.job.is_some(); // The save may be refused.
         }
         let changed =
             self.unsaved || self.draft.is_some() || self.settings() != self.saved_settings;
-        let work = changed && !self.project.items.is_empty();
+        let work = self.job.is_some() || changed && !self.project.items.is_empty();
         if work && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.ask_quit = true;
@@ -677,6 +680,10 @@ impl App {
         }
         let modal = egui::Modal::new(egui::Id::unique("quit")).show(ctx, |ui| {
             ui.heading("Save the project before closing?");
+            if let Some(job) = &self.job {
+                ui.label(format!("Not finished yet: {}.", job.label));
+                ui.label("Saving waits for it. Closing without saving stops it.");
+            }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui.button("Save and close").clicked() {
@@ -685,6 +692,7 @@ impl App {
                     ctx.request_repaint();
                 }
                 if ui.button("Close without saving").clicked() {
+                    self.cancel();
                     (self.ask_quit, self.unsaved, self.draft) = (false, false, None);
                     self.saved_settings = self.settings();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1000,8 +1008,8 @@ impl App {
     }
 
     fn shortcuts(&mut self, ui: &Context) {
-        if self.dialog.is_some() {
-            return; // Keys belong to the profile window.
+        if self.dialog.is_some() || self.ask_quit {
+            return; // Keys belong to the open dialog.
         }
         let pressed = |m: Modifiers, k: Key| {
             ui.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)))
@@ -1612,6 +1620,68 @@ pub(crate) mod tests {
         quit(&mut h, "Save and close");
         assert!(!closes(&mut h) && h.state().draft.is_some());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn closing_asks_while_a_job_runs() {
+        let mut h = Harness::builder()
+            .with_size([1280.0, 800.0])
+            .build_ui_state(|ui, app: &mut App| app.show(ui), app());
+        let start = |h: &mut Harness<'_, App>| {
+            let ctx = h.ctx.clone();
+            let (release, held) = mpsc::channel::<()>();
+            h.state_mut().spawn(&ctx, "Testing", move |_| {
+                let _ = held.recv();
+                Ok(Box::new(|_: &mut App| {}))
+            });
+            release
+        };
+        let ask_close = |h: &mut Harness<'_, App>| {
+            let root = h.input_mut().viewports.entry(egui::ViewportId::ROOT);
+            root.or_default().events.push(egui::ViewportEvent::Close);
+            h.run_steps(4); // The dialog measures itself first.
+            h.state().ask_quit
+        };
+        let told_to_close = |h: &Harness<'_, App>| {
+            let root = &h.output().viewport_output[&egui::ViewportId::ROOT];
+            root.commands.contains(&egui::ViewportCommand::Close)
+        };
+
+        // Nothing is unsaved, but the result of the job would be lost.
+        h.state_mut()
+            .edit(|p| Ok(p.add("cube", sslicer_core::cube(5.0), 0)));
+        h.state_mut().unsaved = false;
+        assert!(!ask_close(&mut h));
+        let _held = start(&mut h);
+        assert!(ask_close(&mut h));
+
+        // Keys belong to the dialog: Escape leaves the job alone.
+        h.key_press(Key::Escape);
+        h.run_steps(2);
+        assert!(!h.state().ask_quit && h.state().job.is_some());
+
+        // Closing without saving stops the job, and the window may go.
+        assert!(ask_close(&mut h));
+        h.get_by_label("Close without saving").click();
+        h.step();
+        assert!(told_to_close(&h) && h.state().job.is_none());
+        assert!(!ask_close(&mut h));
+
+        // Without a part there is nothing to save, so waiting is enough.
+        h.state_mut().project = Project::default();
+        let held = start(&mut h);
+        assert!(ask_close(&mut h));
+        h.get_by_label("Save and close").click();
+        h.run_steps(2);
+        assert!(h.state().job.is_some());
+        drop(held);
+        let since = Instant::now();
+        while !told_to_close(&h) {
+            assert!(since.elapsed().as_secs() < 20, "did not close");
+            std::thread::sleep(Duration::from_millis(20));
+            h.step();
+        }
+        assert!(!ask_close(&mut h));
     }
 
     #[test]
