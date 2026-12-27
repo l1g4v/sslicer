@@ -4180,11 +4180,11 @@ dependencies = [
  "manifold3d",
  "png",
  "pollster",
+ "quick-xml 0.42.0",
  "rayon",
  "serde",
  "stl_io",
  "thiserror 2.0.24",
- "threemf",
  "tobj",
  "toml",
  "wgpu",
@@ -4355,18 +4355,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "threemf"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb7bb9d8a02944be801b2d113eee6330f73b8669445fb5f3b28e842f06b16f73"
-dependencies = [
- "quick-xml 0.42.0",
- "serde",
- "thiserror 2.0.24",
- "zip",
 ]
 
 [[package]]

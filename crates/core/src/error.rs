@@ -62,11 +62,13 @@ pub enum Error {
         source: MeshError,
     },
 
-    /// A 3MF build item references an object id that does not exist.
-    #[error("{path}: build item references missing object id {id}")]
+    /// A 3MF build item or component references an object that does not exist.
+    #[error("{path}: build item references missing object id {id} in part '{part}'")]
     Missing3DfObject {
         /// Path of the 3MF file.
         path: String,
+        /// Model part inside the archive that should hold the object.
+        part: String,
         /// The missing object id.
         id: usize,
     },
