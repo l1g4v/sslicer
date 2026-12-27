@@ -7,8 +7,11 @@
 //! Units: millimetres and seconds. `Speed` values are mm/s.
 
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
+
+use crate::Error;
 
 /// A resin printer (LCD/MSLA machine) profile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -29,18 +32,41 @@ pub struct Printer {
     pub formats: Vec<Format>,
     /// Film type, used by the peel-load model.
     pub film: Film,
+    /// Built-in printer this one was copied from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
 }
 
 impl Printer {
     /// Checks the numbers every part of the slicer relies on.
     pub fn validate(&self) -> Result<(), String> {
-        let px_ok = self.px.iter().all(|p| (1..=65535).contains(p));
-        let volume_ok = self.volume_mm.iter().all(|v| (1.0..=5000.0).contains(v));
-        if px_ok && volume_ok {
-            Ok(())
-        } else {
-            Err(format!("printer '{}': bad px or volume_mm", self.id))
+        joined("printer", &self.name, self.problems())
+    }
+
+    /// Every bad value, one sentence each.
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (what, n) in ["Screen width", "Screen height"].iter().zip(self.px) {
+            limit(&mut out, what, n as f32, 1.0, 65535.0, "px");
         }
+        for (what, v) in ["Build width", "Build depth", "Build height"]
+            .iter()
+            .zip(self.volume_mm)
+        {
+            limit(&mut out, what, v, 1.0, 5000.0, "mm");
+        }
+        if out.is_empty() {
+            for (what, mm) in ["Pixel width", "Pixel depth"]
+                .iter()
+                .zip(self.pixel_pitch_mm())
+            {
+                limit(&mut out, what, mm * 1000.0, 5.0, 500.0, "µm");
+            }
+        }
+        if self.formats.is_empty() {
+            out.push("Pick at least one file format.".into());
+        }
+        out
     }
 
     /// Pixel pitch in mm: `[pitch_x, pitch_y]`, derived from resolution and
@@ -118,29 +144,61 @@ pub struct Resin {
 impl Resin {
     /// Checks the numbers every part of the slicer relies on.
     pub fn validate(&self) -> Result<(), String> {
-        for (name, v, lo, hi) in [
-            ("layer_height", self.layer_height, 0.01, 0.3),
-            ("exposure", self.exposure, 0.01, 600.0),
-            ("bottom_exposure", self.bottom_exposure, 0.01, 600.0),
+        joined("resin", &self.name, self.problems())
+    }
+
+    /// Every bad value, one sentence each.
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        limit(&mut out, "Layer height", self.layer_height, 0.01, 0.3, "mm");
+        limit(&mut out, "Exposure", self.exposure, 0.01, 600.0, "s");
+        limit(
+            &mut out,
+            "Bottom exposure",
+            self.bottom_exposure,
+            0.01,
+            600.0,
+            "s",
+        );
+        for (what, n) in [
+            ("Bottom layers", self.bottom_layers),
+            ("Transition layers", self.transition_layers),
         ] {
-            if !(lo..=hi).contains(&v) {
-                return Err(format!(
-                    "resin '{}': {name} must be between {lo} and {hi}",
-                    self.name
+            limit(&mut out, what, n as f32, 0.0, 1000.0, "layers");
+        }
+        for (group, m) in [("", &self.normal), ("Bottom: ", &self.bottom)] {
+            for (way, stages) in [("Lift", &m.lift), ("Retract", &m.retract)] {
+                for (n, s) in (1..).zip(stages) {
+                    let what = format!("{group}{way} distance {n}");
+                    limit(&mut out, &what, s.distance_mm, 0.0, 100.0, "mm");
+                    // The speed of a stage that does not move is never used.
+                    let slowest = if s.distance_mm > 0.0 { 0.05 } else { 0.0 };
+                    let what = format!("{group}{way} speed {n}");
+                    limit(&mut out, &what, s.speed_mm_s, slowest, 100.0, "mm/s");
+                }
+            }
+            for (what, v) in [
+                ("Rest before lift", m.rest_before_lift),
+                ("Rest after lift", m.rest_after_lift),
+                ("Rest after retract", m.rest_after_retract),
+            ] {
+                limit(&mut out, &format!("{group}{what}"), v, 0.0, 120.0, "s");
+            }
+            let total = |s: &[Stage; 2]| s[0].distance_mm + s[1].distance_mm;
+            if (total(&m.lift) - total(&m.retract)).abs() > 1e-3 {
+                out.push(format!(
+                    "{group}Retract distance must equal the lift distance."
                 ));
             }
         }
-        if self.bottom_layers > 1000 || self.transition_layers > 1000 {
-            return Err(format!("resin '{}': too many bottom layers", self.name));
-        }
-        Ok(())
+        out
     }
 
     /// 0 exact printer, 1 printer class, 2 machine-independent; `None` when the
     /// profile is for another machine.
     pub fn fit(&self, printer: &Printer) -> Option<u8> {
         match (&self.origin.printer, &self.origin.printer_class) {
-            (Some(id), _) => (*id == printer.id).then_some(0),
+            (Some(id), _) => (*id == printer.id || Some(id) == printer.base.as_ref()).then_some(0),
             (None, Some(c)) => (printer_class(printer) == Some(c.as_str())).then_some(1),
             (None, None) => Some(2),
         }
@@ -157,11 +215,15 @@ impl Resin {
     /// Source, date and caveat, one per line.
     pub fn info(&self) -> String {
         let o = &self.origin;
-        let mut lines = vec![match (&o.source, &o.source_date) {
+        let mut lines = Vec::new();
+        if let Some(base) = &o.base {
+            lines.push(format!("Your copy of {base}. Its values may differ from:"));
+        }
+        lines.push(match (&o.source, &o.source_date) {
             (Some(s), Some(d)) => format!("Source: {s} (read {d})"),
             (Some(s), None) => format!("Source: {s}"),
             _ => "No published source".into(),
-        }];
+        });
         lines.extend(o.note.clone());
         lines.extend(self.exposure_warning());
         lines.push("Not tested on hardware.".into());
@@ -216,6 +278,9 @@ pub struct Origin {
     /// Caveat to show the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Built-in resin this one was copied from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
 }
 
 /// Rough LCD class of a printer, from the long side of its screen.
@@ -223,7 +288,8 @@ pub struct Origin {
 /// ponytail: the printer profile does not say mono or colour, so only ids
 /// containing "color" are excluded; add a field if more colour 4K+ machines appear.
 pub fn printer_class(printer: &Printer) -> Option<&'static str> {
-    if printer.id.contains("color") || printer.id.starts_with("prusa-") {
+    let id = printer.base.as_ref().unwrap_or(&printer.id);
+    if id.contains("color") || id.starts_with("prusa-") {
         return None;
     }
     match printer.px[0].max(printer.px[1]) {
@@ -324,6 +390,10 @@ pub struct Pwm {
 /// Built-in printer profiles, loaded from `profiles/printers/*.toml` (each file
 /// cites its source). All untested on hardware.
 pub fn builtin_printers() -> Vec<Printer> {
+    Printer::builtin().to_vec()
+}
+
+fn load_builtin_printers() -> Vec<Printer> {
     // Generated by build.rs from the directory.
     include!(concat!(env!("OUT_DIR"), "/printers.rs"))
         .iter()
@@ -336,6 +406,10 @@ pub fn builtin_printers() -> Vec<Printer> {
 ///
 /// None is tested on hardware (spec section 9).
 pub fn builtin_resins() -> Vec<Resin> {
+    Resin::builtin().to_vec()
+}
+
+fn load_builtin_resins() -> Vec<Resin> {
     let mut all = vec![
         Resin {
             name: "Draft 100µm".into(),
@@ -399,37 +473,226 @@ pub fn config_dir() -> Option<PathBuf> {
     })
 }
 
-/// Built-in printers plus `printers/*.toml` from [`config_dir`]. A user profile
-/// replaces the built-in one with the same id; unusable files are logged and skipped.
+/// Built-in printers plus `printers/*.toml` from [`config_dir`].
 pub fn printers() -> Vec<Printer> {
-    let mut all = builtin_printers();
-    merge(&mut all, user_files("printers", Printer::validate), |p| {
-        &p.id
-    });
-    all
+    Printer::all()
 }
 
-/// Built-in resins plus `resins/*.toml` from [`config_dir`], matched by name.
+/// Built-in resins plus `resins/*.toml` from [`config_dir`].
 pub fn resins() -> Vec<Resin> {
-    let mut all = builtin_resins();
-    merge(&mut all, user_files("resins", Resin::validate), |r| &r.name);
-    all
+    Resin::all()
 }
 
-fn merge<T>(all: &mut Vec<T>, user: Vec<T>, key: fn(&T) -> &String) {
-    for u in user {
-        match all.iter_mut().find(|a| key(a) == key(&u)) {
-            Some(slot) => *slot = u,
-            None => all.push(u),
-        }
+/// Adds a sentence to `out` when `v` is outside `lo..=hi` or not a number.
+fn limit(out: &mut Vec<String>, what: &str, v: f32, lo: f32, hi: f32, unit: &str) {
+    if !(lo..=hi).contains(&v) {
+        out.push(format!("{what} must be between {lo} and {hi} {unit}."));
     }
 }
 
-fn user_files<T: serde::de::DeserializeOwned>(
-    kind: &str,
-    check: fn(&T) -> Result<(), String>,
-) -> Vec<T> {
-    let Some(entries) = config_dir().and_then(|d| std::fs::read_dir(d.join(kind)).ok()) else {
+fn joined(kind: &str, name: &str, problems: Vec<String>) -> Result<(), String> {
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{kind} '{name}': {}", problems.join(" ")))
+    }
+}
+
+/// Lower-case file name or id for a display name.
+fn slug(name: &str) -> String {
+    let s: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .take(60)
+        .collect();
+    match s.trim_matches('-') {
+        "" => "profile".into(),
+        s => s.into(),
+    }
+}
+
+/// `text`, or the first of `text` + `next(2)`, `next(3)`... that is free.
+fn free(text: String, next: impl Fn(u32) -> String, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(&text) {
+        return text;
+    }
+    (2..)
+        .map(next)
+        .find(|t| !taken(t))
+        .expect("some number is free")
+}
+
+/// Printer and resin profiles as the user manages them. Built-in ones never
+/// change; the user's are TOML files in [`config_dir`].
+pub trait Profile: Clone + PartialEq + Serialize + serde::de::DeserializeOwned + 'static {
+    /// "printer" or "resin"; the files are in the folder of its plural.
+    const KIND: &'static str;
+
+    /// What identifies the profile: printer id, resin name.
+    fn key(&self) -> &str;
+    /// Display name.
+    fn name(&self) -> &str;
+    /// Built-in profile it was copied from.
+    fn base(&self) -> Option<&str>;
+    /// Makes it a profile of its own. `key` is ignored where the name is the key.
+    fn identify(&mut self, key: String, name: String, base: Option<String>);
+    /// Bad values, one sentence each.
+    fn bad_values(&self) -> Vec<String>;
+    /// The profiles that ship with the program.
+    fn builtin() -> &'static [Self];
+
+    /// Everything that stops it from being saved, one sentence each.
+    fn check(&self) -> Vec<String> {
+        let mut out = self.bad_values();
+        let name = self.name();
+        if name.trim().is_empty() {
+            out.insert(0, "Enter a name.".into());
+        } else if name.chars().count() > 80 || name.chars().any(char::is_control) {
+            out.insert(
+                0,
+                "The name must be one line of at most 80 characters.".into(),
+            );
+        }
+        out
+    }
+
+    /// True for the key of a built-in profile.
+    fn is_builtin(&self) -> bool {
+        Self::builtin().iter().any(|b| b.key() == self.key())
+    }
+
+    /// Built-in profiles, then the user's.
+    fn all() -> Vec<Self> {
+        let mut all = Self::builtin().to_vec();
+        all.extend(user_files().into_iter().map(|(_, p)| p));
+        all
+    }
+
+    /// An unsaved copy under a name not used in `all`.
+    fn copy(&self, all: &[Self]) -> Self {
+        let base = if self.is_builtin() {
+            Some(self.key().to_string())
+        } else {
+            self.base().map(Into::into)
+        };
+        let stem = self.name().split(" (copy").next().unwrap_or_default();
+        let stem: String = stem.chars().take(65).collect();
+        let mut copy = self.clone();
+        copy.name_freely(format!("{stem} (copy"), ")", base, all);
+        copy
+    }
+
+    /// An unsaved profile with generic values.
+    fn blank(all: &[Self]) -> Self {
+        // The generic 4K printer; the standard 50 µm resin.
+        let generic = if Self::KIND == "resin" { 1 } else { 0 };
+        let mut new = Self::builtin()[generic].clone();
+        new.name_freely(format!("New {}", Self::KIND), "", None, all);
+        new
+    }
+
+    /// Names it `start` + `end`, with a number between them if that is taken.
+    #[doc(hidden)]
+    fn name_freely(&mut self, start: String, end: &str, base: Option<String>, all: &[Self]) {
+        let name = free(
+            format!("{start}{end}"),
+            |n| format!("{start} {n}{end}"),
+            |t| all.iter().any(|p| p.name() == t || p.key() == t),
+        );
+        let key = free_key(&name, all);
+        self.identify(key, name, base);
+    }
+
+    /// The built-in values it started from, under its own name.
+    fn original(&self) -> Option<Self> {
+        let base = self.base()?;
+        let mut o = Self::builtin().iter().find(|b| b.key() == base)?.clone();
+        o.identify(self.key().into(), self.name().into(), Some(base.into()));
+        Some(o)
+    }
+
+    /// Saves it as a user profile and returns it as stored. `replacing` is the
+    /// key of the user profile being changed, `None` for a new one.
+    fn save(&self, replacing: Option<&str>) -> crate::Result<Self> {
+        let fail = |e: String| Err(Error::Prep(e));
+        let kind = Self::KIND;
+        let mut p = self.clone();
+        let all = Self::all();
+        let key = match replacing {
+            Some(k) if Self::builtin().iter().any(|b| b.key() == k) => {
+                return fail(format!("built-in {kind} profiles cannot be changed"));
+            }
+            Some(k) => k.to_string(),
+            None => free_key(self.name(), &all),
+        };
+        let base = self.base().map(Into::into);
+        p.identify(key, self.name().trim().into(), base);
+        let problems = p.check();
+        if !problems.is_empty() {
+            return fail(problems.join(" "));
+        }
+        let clash =
+            |o: &&Self| Some(o.key()) != replacing && (o.key() == p.key() || o.name() == p.name());
+        if let Some(o) = all.iter().find(clash) {
+            let what = if o.is_builtin() { "built-in " } else { "" };
+            return fail(format!(
+                "there is already a {what}{kind} named \"{}\". Choose another name",
+                o.name()
+            ));
+        }
+        let dir = user_dir::<Self>()
+            .ok_or_else(|| Error::Prep("no home directory to save the profile in".into()))?;
+        std::fs::create_dir_all(&dir).map_err(|e| Error::io(dir.display().to_string(), e))?;
+        let old = user_files::<Self>()
+            .into_iter()
+            .find(|(_, o)| Some(o.key()) == replacing);
+        let path = old.map(|(path, _)| path).unwrap_or_else(|| {
+            let s = slug(p.name());
+            let taken = |t: &str| dir.join(format!("{t}.toml")).exists();
+            dir.join(format!(
+                "{}.toml",
+                free(s.clone(), |n| format!("{s}-{n}"), taken)
+            ))
+        });
+        let text = toml::to_string(&p).map_err(|e| Error::Prep(e.to_string()))?;
+        crate::export::write_atomic(&path, text.as_bytes())?;
+        Ok(p)
+    }
+
+    /// Deletes a user profile's file.
+    fn delete(&self) -> crate::Result<()> {
+        let kind = Self::KIND;
+        if self.is_builtin() {
+            let e = format!("built-in {kind} profiles cannot be deleted");
+            return Err(Error::Prep(e));
+        }
+        let (path, _) = user_files::<Self>()
+            .into_iter()
+            .find(|(_, o)| o.key() == self.key())
+            .ok_or_else(|| Error::Prep(format!("the {kind} \"{}\" is not saved", self.name())))?;
+        std::fs::remove_file(&path).map_err(|e| Error::io(path.display().to_string(), e))
+    }
+}
+
+fn free_key<P: Profile>(name: &str, all: &[P]) -> String {
+    let s = slug(name);
+    free(
+        s.clone(),
+        |n| format!("{s}-{n}"),
+        |t| all.iter().any(|p| p.key() == t),
+    )
+}
+
+fn user_dir<P: Profile>() -> Option<PathBuf> {
+    Some(config_dir()?.join(format!("{}s", P::KIND)))
+}
+
+/// The user's profiles with their files. Unusable files are logged and skipped;
+/// one that reuses a key (older versions let it replace a built-in profile) is
+/// listed as a copy.
+fn user_files<P: Profile>() -> Vec<(PathBuf, P)> {
+    let Some(entries) = user_dir::<P>().and_then(|d| std::fs::read_dir(d).ok()) else {
         return Vec::new();
     };
     let mut paths: Vec<PathBuf> = entries
@@ -437,42 +700,80 @@ fn user_files<T: serde::de::DeserializeOwned>(
         .filter(|p| p.extension().is_some_and(|e| e == "toml"))
         .collect();
     paths.sort();
-    let load = |p: &PathBuf| -> Result<T, String> {
+    let load = |p: &PathBuf| -> Result<P, String> {
         let text = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
-        let value = toml::from_str(&text).map_err(|e| e.to_string())?;
-        check(&value).map(|()| value)
+        let value: P = toml::from_str(&text).map_err(|e| e.to_string())?;
+        let problems = value.check();
+        if problems.is_empty() {
+            Ok(value)
+        } else {
+            Err(problems.join(" "))
+        }
     };
-    paths
-        .iter()
-        .filter_map(|p| match load(p) {
-            Ok(v) => Some(v),
-            Err(e) => {
-                log::warn!("ignoring profile {}: {e}", p.display());
-                None
+    let mut seen = P::builtin().to_vec();
+    let mut out = Vec::new();
+    for path in paths {
+        match load(&path) {
+            Ok(mut p) => {
+                if seen.iter().any(|o| o.key() == p.key()) {
+                    p = p.copy(&seen);
+                }
+                seen.push(p.clone());
+                out.push((path, p));
             }
-        })
-        .collect()
+            Err(e) => log::warn!("ignoring profile {}: {e}", path.display()),
+        }
+    }
+    out
 }
 
-/// Saves a resin as a user profile, replacing one with the same name.
-pub fn save_resin(resin: &Resin) -> crate::Result<PathBuf> {
-    use crate::Error;
-    resin.validate().map_err(Error::Prep)?;
-    let slug: String = resin
-        .name
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { '-' })
-        .take(80)
-        .collect();
-    if slug.trim_matches('-').is_empty() {
-        return Err(Error::Prep("the resin profile needs a name".into()));
+impl Profile for Printer {
+    const KIND: &'static str = "printer";
+
+    fn key(&self) -> &str {
+        &self.id
     }
-    let dir = config_dir()
-        .ok_or_else(|| Error::Prep("no home directory to save the profile in".into()))?
-        .join("resins");
-    std::fs::create_dir_all(&dir).map_err(|e| Error::io(dir.display().to_string(), e))?;
-    let path = dir.join(format!("{slug}.toml"));
-    let text = toml::to_string(resin).map_err(|e| Error::Prep(e.to_string()))?;
-    crate::export::write_atomic(&path, text.as_bytes())?;
-    Ok(path)
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn base(&self) -> Option<&str> {
+        self.base.as_deref()
+    }
+    fn identify(&mut self, key: String, name: String, base: Option<String>) {
+        (self.id, self.name, self.base) = (key, name, base);
+    }
+    fn bad_values(&self) -> Vec<String> {
+        self.problems()
+    }
+    fn builtin() -> &'static [Self] {
+        static ALL: LazyLock<Vec<Printer>> = LazyLock::new(load_builtin_printers);
+        &ALL
+    }
+}
+
+impl Profile for Resin {
+    const KIND: &'static str = "resin";
+
+    fn key(&self) -> &str {
+        &self.name
+    }
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn base(&self) -> Option<&str> {
+        self.origin.base.as_deref()
+    }
+    fn identify(&mut self, _: String, name: String, base: Option<String>) {
+        self.name = name;
+        self.origin.base = base;
+        // The user's own values are not the generic ones any more.
+        self.origin.note.take_if(|n| n == GENERIC);
+    }
+    fn bad_values(&self) -> Vec<String> {
+        self.problems()
+    }
+    fn builtin() -> &'static [Self] {
+        static ALL: LazyLock<Vec<Resin>> = LazyLock::new(load_builtin_resins);
+        &ALL
+    }
 }

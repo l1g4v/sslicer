@@ -10,7 +10,7 @@ use eframe::egui::{
 use glam::{EulerRot, Quat, Vec3};
 use sslicer_core::prep::split::{PegOptions, SplitOptions};
 use sslicer_core::support::{Cross, Mode, Preset, SupportParams};
-use sslicer_core::{Device, SliceGrid, Transform, profile};
+use sslicer_core::{Device, SliceGrid, Transform};
 
 use crate::app::{ACCENT, App, BAD, Notice, STEPS, Step, Tool, WARN};
 use crate::layer;
@@ -203,7 +203,7 @@ impl App {
                     .show(ui, |ui| {
                         ui.add_space(6.0);
                         ui.add_enabled_ui(self.job.is_none(), |ui| {
-                            self.profiles(ui);
+                            self.profile_picker(ui);
                             ui.separator();
                             match self.step {
                                 Step::Import => self.import_step(ui, &ctx),
@@ -217,61 +217,6 @@ impl App {
                         ui.add_space(12.0);
                     });
             });
-    }
-
-    fn profiles(&mut self, ui: &mut Ui) {
-        let mut printer = None;
-        let mut resin = None;
-        Grid::new("profiles").num_columns(2).show(ui, |ui| {
-            let l = ui.label("Printer");
-            ComboBox::from_id_salt("printer")
-                .width(260.0)
-                .selected_text(&self.printer.name)
-                .show_ui(ui, |ui| {
-                    for p in &self.printers {
-                        let [x, y, z] = p.volume_mm;
-                        if ui
-                            .selectable_label(p.id == self.printer.id, &p.name)
-                            .on_hover_text(format!("{x:.0} x {y:.0} x {z:.0} mm"))
-                            .clicked()
-                        {
-                            printer = Some(p.clone());
-                        }
-                    }
-                })
-                .response
-                .labelled_by(l.id);
-            ui.end_row();
-            let l = ui.label("Resin");
-            ComboBox::from_id_salt("resin")
-                .width(260.0)
-                .selected_text(self.resin.label())
-                .show_ui(ui, |ui| {
-                    for r in profile::resins_for(&self.resins, &self.printer) {
-                        if ui
-                            .selectable_label(r.name == self.resin.name, r.label())
-                            .on_hover_text(r.info())
-                            .clicked()
-                        {
-                            resin = Some(r.clone());
-                        }
-                    }
-                })
-                .response
-                .on_hover_text(self.resin.info())
-                .labelled_by(l.id);
-            ui.end_row();
-        });
-        if let Some(w) = self.resin.exposure_warning() {
-            ui.weak(w);
-        }
-        if let Some(p) = printer {
-            self.set_printer(p);
-        }
-        if let Some(r) = resin {
-            self.resin = r;
-            self.clear_slices();
-        }
     }
 
     fn part_list(&mut self, ui: &mut Ui) {
@@ -979,7 +924,17 @@ impl App {
                         .changed();
                 }
             });
-            stale |= self.resin_fields(ui);
+            stale |= crate::profiles::resin_form(ui, &mut self.resin);
+            for p in self.resin.problems() {
+                ui.colored_label(BAD, p);
+            }
+            if ui
+                .button("Save as profile")
+                .on_hover_text("Keeps these values for other projects")
+                .clicked()
+            {
+                self.edit_resin();
+            }
         });
         if stale {
             self.clear_slices();
@@ -998,69 +953,6 @@ impl App {
         if self.sliced.is_some() {
             self.next(ui, ctx, Step::Export, true);
         }
-    }
-
-    /// Exposure settings; returns true when one changed.
-    fn resin_fields(&mut self, ui: &mut Ui) -> bool {
-        let r = &mut self.resin;
-        let mut changed = false;
-        Grid::new("resin-fields").num_columns(2).show(ui, |ui| {
-            changed |= number(ui, "Layer height", &mut r.layer_height, 0.01, 0.2, " mm");
-            changed |= number(ui, "Exposure", &mut r.exposure, 0.1, 60.0, " s");
-            changed |= number(
-                ui,
-                "Bottom exposure",
-                &mut r.bottom_exposure,
-                0.1,
-                200.0,
-                " s",
-            );
-            for (name, v) in [
-                ("Bottom layers", &mut r.bottom_layers),
-                ("Transition layers", &mut r.transition_layers),
-            ] {
-                let l = ui.label(name);
-                changed |= ui
-                    .add(DragValue::new(v).range(0..=100))
-                    .labelled_by(l.id)
-                    .changed();
-                ui.end_row();
-            }
-            for (name, m) in [("", &mut r.normal), ("Bottom ", &mut r.bottom)] {
-                for (stage, s) in m.lift.iter_mut().enumerate() {
-                    let n = stage + 1;
-                    let label = format!("{name}lift {n}");
-                    changed |= number(ui, &label, &mut s.distance_mm, 0.0, 20.0, " mm");
-                    let label = format!("{name}lift speed {n}");
-                    changed |= number(ui, &label, &mut s.speed_mm_s, 0.1, 20.0, " mm/s");
-                }
-                let label = format!("{name}rest after lift");
-                changed |= number(ui, &label, &mut m.rest_after_lift, 0.0, 30.0, " s");
-            }
-            let l = ui.label("Profile name");
-            ui.add(TextEdit::singleline(&mut r.name).desired_width(150.0))
-                .labelled_by(l.id);
-            ui.end_row();
-        });
-        if changed {
-            // Retract the same way back, or the plate would drift.
-            for m in [&mut r.normal, &mut r.bottom] {
-                m.retract[0].distance_mm = m.lift[1].distance_mm;
-                m.retract[1].distance_mm = m.lift[0].distance_mm;
-            }
-        }
-        if ui
-            .button("Save resin profile")
-            .on_hover_text("Keeps these values under the profile name")
-            .clicked()
-        {
-            self.notice = Some(match profile::save_resin(&self.resin) {
-                Ok(path) => Notice::Info(format!("Saved {}", path.display())),
-                Err(e) => Notice::Error(e.to_string()),
-            });
-            self.resins = profile::resins();
-        }
-        changed
     }
 
     fn slice_result(&mut self, ui: &mut Ui) {

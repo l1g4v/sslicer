@@ -4,6 +4,7 @@ mod app;
 mod camera;
 mod layer;
 mod panels;
+mod profiles;
 mod render;
 mod viewport;
 
