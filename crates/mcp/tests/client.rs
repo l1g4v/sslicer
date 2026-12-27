@@ -81,6 +81,7 @@ async fn full_workflow() {
     let names: Vec<_> = tools.iter().map(|t| t.name.as_ref()).collect();
     for wanted in [
         "import_model",
+        "manage_beds",
         "inspect_scene",
         "transform",
         "orient",
@@ -199,6 +200,53 @@ async fn full_workflow() {
     assert!(not_a_project.is_err());
 
     call(&client, "undo", json!({})).await.unwrap();
+    client.cancel().await.unwrap();
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test]
+async fn beds_can_be_managed() {
+    let base = folders("beds");
+    let work = base.join("work");
+    let (client, _) = start(&base, &["--allow-dir", work.to_str().unwrap()]).await;
+    call(&client, "import_model", json!({ "path": "table.stl", "plate": 0 }))
+        .await
+        .unwrap();
+    // A named second bed, with the part moved onto it.
+    let add = call(
+        &client,
+        "manage_beds",
+        json!({ "action": "add", "name": "Upper" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(add["result"]["name"], "Upper");
+    let moved = call(
+        &client,
+        "manage_beds",
+        json!({ "action": "move", "part": 1, "bed": 1 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(moved["result"]["bed"], 1);
+    let scene = call(&client, "inspect_scene", json!({})).await.unwrap();
+    assert_eq!(scene["plates"], 2);
+    assert_eq!(scene["parts"][0]["plate"], 1);
+    assert_eq!(scene["beds"].as_array().unwrap().len(), 2);
+    // Removing a bed folds its part onto the first; the last bed stays.
+    call(&client, "manage_beds", json!({ "action": "remove", "bed": 0 }))
+        .await
+        .unwrap();
+    let scene = call(&client, "inspect_scene", json!({})).await.unwrap();
+    assert_eq!(scene["plates"], 1);
+    assert_eq!(scene["parts"][0]["plate"], 0);
+    let last = call(
+        &client,
+        "manage_beds",
+        json!({ "action": "remove", "bed": 0 }),
+    )
+    .await;
+    assert!(last.is_err(), "must keep at least one bed");
     client.cancel().await.unwrap();
     std::fs::remove_dir_all(base).unwrap();
 }

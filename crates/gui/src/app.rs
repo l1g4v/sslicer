@@ -95,6 +95,10 @@ pub struct App {
     pub info: Vec<Info>,
     pub selected: Option<u32>,
     pub plate: usize,
+    /// Bed-management UI state: the rename buffer and its two dialogs.
+    pub bed_name: String,
+    pub renaming_bed: bool,
+    pub confirm_remove_bed: bool,
 
     pub printers: Vec<Printer>,
     pub resins: Vec<Resin>,
@@ -164,6 +168,9 @@ impl App {
             info: Vec::new(),
             selected: None,
             plate: 0,
+            bed_name: String::new(),
+            renaming_bed: false,
+            confirm_remove_bed: false,
             camera: Camera::for_volume(printer.volume_mm),
             params: SupportParams::default().with_film(printer.film),
             layer_view: layer::View {
@@ -465,7 +472,7 @@ impl App {
             let (project, setup) = Project::open(&path)?;
             Ok(Box::new(move |app: &mut App| {
                 app.commit(project);
-                app.show_plate(0);
+                app.show_plate(app.project.active_bed.min(app.project.plates() - 1));
                 app.unsaved = false;
                 app.step = app.step.max_import();
                 if let Some(id) = setup.printer {
@@ -499,7 +506,8 @@ impl App {
             return;
         }
         let known = self.project_path.clone();
-        let project = self.project.clone();
+        let mut project = self.project.clone();
+        project.active_bed = self.plate;
         let setup = Setup {
             printer: Some(self.printer.id.clone()),
             resin: Some(self.resin.clone()),
@@ -743,6 +751,60 @@ impl App {
                 Ok(done(path))
             });
         }
+    }
+
+    /// Exports every bed that has parts as its own STL, named after the bed and
+    /// written beside the current export path. Empty beds are skipped.
+    pub fn export_all_beds(&mut self, ui: &Context) {
+        let base = PathBuf::from(self.export_path.trim());
+        let dir = base
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let stem = base
+            .file_stem()
+            .map_or_else(|| "print".to_string(), |s| s.to_string_lossy().into_owned());
+        let project = self.project.clone();
+        let beds: Vec<(usize, String)> = (0..project.plates())
+            .filter(|&b| project.on_plate(b).next().is_some())
+            .map(|b| {
+                let safe: String = project.beds[b]
+                    .name
+                    .trim()
+                    .chars()
+                    .map(|c| {
+                        if c.is_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '-'
+                        }
+                    })
+                    .collect();
+                (
+                    b,
+                    if safe.is_empty() {
+                        format!("bed{}", b + 1)
+                    } else {
+                        safe
+                    },
+                )
+            })
+            .collect();
+        self.spawn(ui, "Writing STL for every bed", move |_| {
+            let mut written = 0;
+            for (bed, name) in &beds {
+                let path = dir.join(format!("{stem}-{name}.stl"));
+                project.export_stl(*bed, &path, true)?;
+                written += 1;
+            }
+            Ok(Box::new(move |app: &mut App| {
+                app.notice = Some(Notice::Info(format!(
+                    "Exported {written} {} as STL.",
+                    if written == 1 { "bed" } else { "beds" }
+                )));
+            }))
+        })
     }
 
     pub fn go_to(&mut self, ui: &Context, step: Step) {

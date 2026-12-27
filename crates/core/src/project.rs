@@ -1,10 +1,13 @@
 //! A print job being prepared: the document shared by the GUI and the MCP server.
 //!
 //! A [`Project`] holds world-space parts, each with optional supports, spread
-//! over one or more plates. Parts always rest on the plate (Z=0) or stand on
-//! their supports. Meshes are behind [`Arc`], so cloning a project is cheap:
-//! callers run slow operations on a clone in a worker thread and swap it in on
-//! success, which also gives snapshot undo.
+//! over one or more beds (build plates). A bed is a named slice of the build
+//! volume holding its own parts; [`Project::beds`] lists them in order and
+//! [`Project::active_bed`] marks the one being worked on. A project always
+//! keeps at least one bed. Parts always rest on their bed's plate (Z=0) or
+//! stand on their supports. Meshes are behind [`Arc`], so cloning a project is
+//! cheap: callers run slow operations on a clone in a worker thread and swap it
+//! in on success, which also gives snapshot undo.
 
 mod file;
 
@@ -12,6 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use glam::{Quat, Vec3};
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::export::{self, Writer};
@@ -126,12 +130,50 @@ impl Item {
     }
 }
 
-/// Parts, supports and plates. See the module docs.
-#[derive(Debug, Clone, Default)]
+/// One build plate ("bed") of a project. Each bed holds its own set of parts
+/// and is sliced and exported on its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bed {
+    /// Display name; the user can rename it.
+    pub name: String,
+}
+
+impl Bed {
+    /// A bed with the given name.
+    pub fn new(name: impl Into<String>) -> Self {
+        Bed { name: name.into() }
+    }
+
+    /// A generated bed named "Bed N", counting from 1.
+    pub fn numbered(n: usize) -> Self {
+        Bed {
+            name: format!("Bed {n}"),
+        }
+    }
+}
+
+/// Parts, supports and beds. See the module docs.
+#[derive(Debug, Clone)]
 pub struct Project {
-    /// All parts, in import order.
+    /// All parts, in import order. `Item.plate` is the index of the bed the
+    /// part is on.
     pub items: Vec<Item>,
+    /// The beds (build plates), in order; never empty.
+    pub beds: Vec<Bed>,
+    /// Index of the bed being worked on.
+    pub active_bed: usize,
     next_id: u32,
+}
+
+impl Default for Project {
+    fn default() -> Self {
+        Project {
+            items: Vec::new(),
+            beds: vec![Bed::numbered(1)],
+            active_bed: 0,
+            next_id: 0,
+        }
+    }
 }
 
 fn bad(message: impl Into<String>) -> Error {
@@ -159,13 +201,17 @@ impl Project {
         self.items.iter().filter(move |i| i.plate == plate)
     }
 
-    /// Number of plates in use, at least 1.
+    /// Number of beds (build plates) in the project, at least 1.
     pub fn plates(&self) -> usize {
-        self.items.iter().map(|i| i.plate + 1).max().unwrap_or(1)
+        self.beds.len()
     }
 
-    /// Adds a mesh, resting on the plate; returns its id.
+    /// Adds a mesh, resting on the plate; returns its id. The bed for `plate`
+    /// is created if it is not there yet, so a part never ends up without one.
     pub fn add(&mut self, name: impl Into<String>, mesh: Mesh, plate: usize) -> u32 {
+        while self.beds.len() <= plate {
+            self.beds.push(Bed::numbered(self.beds.len() + 1));
+        }
         self.next_id += 1;
         let mut item = Item {
             id: self.next_id,
@@ -230,12 +276,66 @@ impl Project {
         Ok(self.next_id)
     }
 
-    /// Puts a part on another plate.
-    pub fn set_plate(&mut self, id: u32, plate: usize) -> Result<()> {
-        if plate > self.items.len() {
-            return Err(bad(format!("plate {plate} is out of range")));
+    /// Puts a part on another bed. `bed` is an index into [`Project::beds`].
+    pub fn move_to_bed(&mut self, id: u32, bed: usize) -> Result<()> {
+        if bed >= self.beds.len() {
+            return Err(bad(format!("bed {bed} does not exist")));
         }
-        self.get_mut(id)?.plate = plate;
+        self.get_mut(id)?.plate = bed;
+        Ok(())
+    }
+
+    /// Adds a bed at the end and returns its index. `name` defaults to
+    /// "Bed N", counting from 1.
+    pub fn add_bed(&mut self, name: Option<String>) -> usize {
+        let name = name
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| format!("Bed {}", self.beds.len() + 1));
+        self.beds.push(Bed { name });
+        self.beds.len() - 1
+    }
+
+    /// Renames a bed. The name must not be empty once trimmed.
+    pub fn rename_bed(&mut self, bed: usize, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(bad("the bed name is empty"));
+        }
+        self.beds
+            .get_mut(bed)
+            .ok_or_else(|| bad(format!("bed {bed} does not exist")))?
+            .name = name.to_string();
+        Ok(())
+    }
+
+    /// Makes a bed the active one; the others stay as they are.
+    pub fn set_active_bed(&mut self, bed: usize) -> Result<()> {
+        if bed >= self.beds.len() {
+            return Err(bad(format!("bed {bed} does not exist")));
+        }
+        self.active_bed = bed;
+        Ok(())
+    }
+
+    /// Removes a bed and closes the gap in the numbering. Parts on it move to
+    /// the first bed left. A project always keeps at least one bed.
+    pub fn remove_bed(&mut self, bed: usize) -> Result<()> {
+        if self.beds.len() <= 1 {
+            return Err(bad("a project must keep at least one bed"));
+        }
+        if bed >= self.beds.len() {
+            return Err(bad(format!("bed {bed} does not exist")));
+        }
+        self.beds.remove(bed);
+        for item in &mut self.items {
+            if item.plate > bed {
+                item.plate -= 1;
+            } else if item.plate == bed {
+                item.plate = 0;
+            }
+        }
+        self.active_bed = self.active_bed.min(self.beds.len() - 1);
         Ok(())
     }
 
@@ -279,9 +379,9 @@ impl Project {
         self.transform(id, Transform(glam::Affine3A::from_quat(rotation)))
     }
 
-    /// Lays out every part, opening more plates when needed. Returns the number
-    /// of plates. Nothing changes on error.
-    // ponytail: first-fit over bounding boxes; nest outlines when plates get crowded.
+    /// Lays out every part, opening more beds when needed. Returns the number
+    /// of beds used. Nothing changes on error.
+    // ponytail: first-fit over bounding boxes; nest outlines when beds get crowded.
     pub fn arrange(&mut self, printer: &Printer, gap: f32) -> Result<usize> {
         if !(0.0..=100.0).contains(&gap) {
             return Err(bad("gap must be 0 to 100 mm"));
@@ -308,6 +408,10 @@ impl Project {
             scene.add(&self.items[i].name, corners);
             arrange(&mut scene, size, gap)?;
             plates.push((scene, vec![i]));
+        }
+        // Make sure every plate the layout used has a bed to live in.
+        while self.beds.len() < plates.len() {
+            self.beds.push(Bed::numbered(self.beds.len() + 1));
         }
         for (plate, (scene, members)) in plates.iter().enumerate() {
             for (object, &i) in scene.objects.iter().zip(members) {
