@@ -266,7 +266,7 @@ fn encode_v1_mesh(mesh: &Mesh) -> Vec<u8> {
             out.extend(x.to_le_bytes());
         }
     }
-    for t in &mesh.triangles {
+    for t in mesh.triangles.iter() {
         for i in t {
             out.extend(i.to_le_bytes());
         }

@@ -8,6 +8,8 @@ pub mod export;
 pub mod import;
 pub mod primitives;
 
+use std::sync::Arc;
+
 use glam::Vec3;
 use rayon::prelude::*;
 
@@ -21,8 +23,10 @@ use crate::error::MeshError;
 pub struct Mesh {
     /// Vertex positions in mm.
     pub vertices: Vec<Vec3>,
-    /// Triangle index triples into [`Mesh::vertices`].
-    pub triangles: Vec<[u32; 3]>,
+    /// Triangle index triples into [`Mesh::vertices`]. Copies share the list,
+    /// so moving a part only stores new vertices; edit it with
+    /// [`Mesh::triangles_mut`].
+    pub triangles: Arc<Vec<[u32; 3]>>,
 }
 
 impl Mesh {
@@ -30,8 +34,21 @@ impl Mesh {
     pub fn new(vertices: Vec<Vec3>, triangles: Vec<[u32; 3]>) -> Self {
         Mesh {
             vertices,
-            triangles,
+            triangles: Arc::new(triangles),
         }
+    }
+
+    /// The same triangles with the vertices moved to other places.
+    pub fn with_vertices(&self, vertices: Vec<Vec3>) -> Self {
+        Mesh {
+            vertices,
+            triangles: self.triangles.clone(),
+        }
+    }
+
+    /// The triangle list for editing; a list shared with copies is copied first.
+    pub fn triangles_mut(&mut self) -> &mut Vec<[u32; 3]> {
+        Arc::make_mut(&mut self.triangles)
     }
 
     /// Number of vertices.
@@ -104,7 +121,7 @@ impl Mesh {
     /// Total surface area in mm².
     pub fn surface_area(&self) -> f32 {
         let mut area = 0.0;
-        for [a, b, c] in &self.triangles {
+        for [a, b, c] in self.triangles.iter() {
             let va = self.vertices[*a as usize];
             let vb = self.vertices[*b as usize];
             let vc = self.vertices[*c as usize];
@@ -142,7 +159,7 @@ impl Mesh {
             vertices: self.vertices.iter().map(|v| t.apply_point(*v)).collect(),
             // A mirroring transform would turn the mesh inside out.
             triangles: if t.matrix().matrix3.determinant() < 0.0 {
-                self.triangles.iter().map(|&[a, b, c]| [a, c, b]).collect()
+                Arc::new(self.triangles.iter().map(|&[a, b, c]| [a, c, b]).collect())
             } else {
                 self.triangles.clone()
             },

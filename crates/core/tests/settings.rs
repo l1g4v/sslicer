@@ -175,14 +175,14 @@ fn other_modifier_parameters_change_the_output() {
     assert_ne!(voxel(0.4).vertices.len(), voxel(1.0).vertices.len());
 
     let mut open = cube(10.0);
-    open.triangles.pop();
+    open.triangles_mut().pop();
     let opts = |max_hole_edges| RepairOptions {
         max_hole_edges,
         ..RepairOptions::default()
     };
     assert_eq!(repair(&open, &opts(3)).unwrap().1.holes_filled, 1);
     let mut wide = cube(10.0);
-    wide.triangles.truncate(10); // one square face missing: 4 edges
+    wide.triangles_mut().truncate(10); // one square face missing: 4 edges
     assert!(repair(&wide, &opts(3)).is_err());
     assert!(repair(&wide, &opts(4)).is_ok());
 

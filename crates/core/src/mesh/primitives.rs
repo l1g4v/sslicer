@@ -141,7 +141,7 @@ pub fn hollow_box(outer: f32, inner: f32) -> Mesh {
     // point INTO the cavity) so the non-zero-winding slicer reads the cavity
     // as a hole: outer loop CW => interior +1, cavity loop CCW => -1, which
     // cancels to 0 inside the cavity and leaves the walls filled.
-    mesh.triangles.extend_from_slice(&[
+    mesh.triangles_mut().extend_from_slice(&[
         // Cavity bottom (z = centre - hi), normal +Z (into cavity, up).
         [base + 2, base + 3, base],
         [base + 1, base + 2, base],

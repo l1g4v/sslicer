@@ -87,7 +87,7 @@ pub fn repair(mesh: &Mesh, opts: &RepairOptions) -> Result<(Mesh, RepairReport)>
         .collect();
     keep.sort_unstable();
     report.dropped = out.triangles.len() - keep.len();
-    out.triangles = keep.iter().map(|&i| out.triangles[i]).collect();
+    *out.triangles_mut() = keep.iter().map(|&i| out.triangles[i]).collect();
 
     orient_consistently(&mut out, &mut report);
     fill_holes(&mut out, opts.max_hole_edges, &mut report);
@@ -173,7 +173,7 @@ fn orient_consistently(mesh: &mut Mesh, report: &mut RepairReport) {
                     let u = mesh.triangles[j];
                     // A consistent neighbour walks the edge as b -> a.
                     if (0..3).any(|k| u[k] == a && u[(k + 1) % 3] == b) {
-                        mesh.triangles[j].swap(1, 2);
+                        mesh.triangles_mut()[j].swap(1, 2);
                         report.flipped += 1;
                     }
                     done[j] = true;
@@ -213,10 +213,10 @@ fn fill_holes(mesh: &mut Mesh, max_edges: usize, report: &mut RepairReport) {
                         Some(mesh.vertices.len() as u32 - 1)
                     };
                     match hub {
-                        None => mesh.triangles.push([ring[0], ring[1], ring[2]]),
+                        None => mesh.triangles_mut().push([ring[0], ring[1], ring[2]]),
                         Some(c) => {
                             for k in 0..ring.len() {
-                                mesh.triangles
+                                mesh.triangles_mut()
                                     .push([ring[k], ring[(k + 1) % ring.len()], c]);
                             }
                         }
@@ -244,7 +244,7 @@ fn orient_outward(mesh: &mut Mesh, report: &mut RepairReport) {
         let v = volume(&submesh(mesh, shell.iter().copied()));
         if (v < 0.0) != (depth % 2 == 1) {
             for &t in shell {
-                mesh.triangles[t].swap(1, 2);
+                mesh.triangles_mut()[t].swap(1, 2);
             }
             report.flipped += shell.len();
         }

@@ -24,6 +24,7 @@ use crate::mesh::export::export_stl;
 use crate::mesh::import::import_scene;
 use crate::mesh::{Aabb, Mesh};
 use crate::prep::arrange::arrange;
+use crate::prep::history::Snapshot;
 use crate::prep::hollow::{DrainHole, HollowOptions, drill, hollow};
 use crate::prep::orient::{OrientWeights, Orientation, auto_orient};
 use crate::prep::repair::{RepairOptions, RepairReport, repair};
@@ -134,10 +135,7 @@ impl Item {
         self.mesh = Arc::new(lift(&self.mesh, z));
         if let Some(s) = &mut self.source {
             let up = Vec3::Z * dz;
-            *s = Arc::new(Mesh::new(
-                s.vertices.iter().map(|&v| v + up).collect(),
-                s.triangles.clone(),
-            ));
+            *s = Arc::new(s.with_vertices(s.vertices.iter().map(|&v| v + up).collect()));
         }
         self.holes.iter_mut().for_each(|h| h.position.z += dz);
     }
@@ -146,12 +144,8 @@ impl Item {
     fn carry(&mut self, t: &Transform) {
         // Z is copied, not computed, so everything stays exactly on the plate.
         let at = |p: Vec3| t.apply_point(p).truncate().extend(p.z);
-        let moved = |m: &Mesh| {
-            Arc::new(Mesh::new(
-                m.vertices.iter().map(|&v| at(v)).collect(),
-                m.triangles.clone(),
-            ))
-        };
+        let moved =
+            |m: &Mesh| Arc::new(m.with_vertices(m.vertices.iter().map(|&v| at(v)).collect()));
         self.mesh = moved(&self.mesh);
         self.source = self.source.as_deref().map(moved);
         for h in &mut self.holes {
@@ -228,6 +222,23 @@ impl Default for Project {
             active_bed: 0,
             next_id: 0,
         }
+    }
+}
+
+impl Snapshot for Project {
+    fn blocks(&self) -> Vec<(usize, usize)> {
+        let meshes = self.items.iter().flat_map(|i| {
+            let supports = i.supports.as_ref().map(|s| &s.mesh);
+            [Some(&i.mesh), i.source.as_ref(), supports]
+        });
+        let blocks = meshes.flatten().flat_map(|m| {
+            let (v, t) = (m.vertices.as_slice(), m.triangles.as_slice());
+            [
+                (v.as_ptr().addr(), size_of_val(v)),
+                (t.as_ptr().addr(), size_of_val(t)),
+            ]
+        });
+        blocks.collect()
     }
 }
 

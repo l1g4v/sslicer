@@ -119,7 +119,7 @@ fn manual_cut_is_capped() {
 #[test]
 fn bad_input_errors_and_is_unchanged() {
     let mut open = cube(200.0);
-    open.triangles.pop();
+    open.triangles_mut().pop();
     let before = open.clone();
     let opts = SplitOptions::new([100.0, 100.0, 100.0]);
     assert!(matches!(
@@ -195,7 +195,7 @@ fn connected_surfaces(m: &Mesh) -> usize {
     let mut label: Vec<usize> = (0..m.vertices.len()).collect();
     loop {
         let mut changed = false;
-        for t in &m.triangles {
+        for t in m.triangles.iter() {
             let low = t.iter().map(|&i| label[i as usize]).min().unwrap();
             for &i in t {
                 changed |= label[i as usize] != low;
@@ -220,7 +220,7 @@ fn repair_fixes_soup_holes_and_winding() {
         for copy in 0..if i == 3 { 2 } else { 1 } {
             let n = soup.vertices.len() as u32;
             soup.vertices.extend(t.map(|v| good.vertices[v as usize]));
-            soup.triangles.push(if i == 5 && copy == 0 {
+            soup.triangles_mut().push(if i == 5 && copy == 0 {
                 [n, n + 2, n + 1]
             } else {
                 [n, n + 1, n + 2]

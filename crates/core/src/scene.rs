@@ -139,6 +139,8 @@ pub struct Scene {
     pub objects: Vec<SceneObject>,
 }
 
+impl crate::prep::history::Snapshot for Scene {}
+
 impl Scene {
     /// An empty scene.
     pub fn new() -> Self {

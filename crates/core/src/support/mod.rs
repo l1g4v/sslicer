@@ -143,6 +143,8 @@ pub struct Report {
     pub support_volume_mm3: f32,
 }
 
+impl crate::prep::history::Snapshot for SupportSet {}
+
 /// A part prepared for support work. Reuse it for [`SupportSet::regenerate_on`],
 /// [`SupportSet::build_on`] and [`validate_on`] while the part does not change.
 pub struct Surface<'a> {
@@ -211,10 +213,7 @@ impl Near {
 /// Translates the part so its lowest point sits at `z`.
 pub fn lift(part: &Mesh, z: f32) -> Mesh {
     let dz = part.bounds().map_or(0.0, |b| z - b.min.z);
-    Mesh::new(
-        part.vertices.iter().map(|v| *v + Vec3::Z * dz).collect(),
-        part.triangles.clone(),
-    )
+    part.with_vertices(part.vertices.iter().map(|v| *v + Vec3::Z * dz).collect())
 }
 
 impl SupportSet {

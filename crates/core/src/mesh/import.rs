@@ -393,7 +393,7 @@ impl Package {
                     count,
                 }));
             }
-            out.triangles
+            out.triangles_mut()
                 .push([t.v1, t.v2, t.v3].map(|v| base + v as u32));
         }
         Ok(())

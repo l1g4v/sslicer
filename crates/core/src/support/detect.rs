@@ -407,7 +407,7 @@ pub fn local_minima(mesh: &Mesh, bvh: &Bvh) -> Vec<Minimum> {
     let mut pos = Vec::new();
     let mut normals: Vec<Vec3> = Vec::new();
     let mut corners: Vec<[usize; 3]> = Vec::with_capacity(mesh.triangles.len());
-    for t in &mesh.triangles {
+    for t in mesh.triangles.iter() {
         let v = t.map(|i| mesh.vertices[i as usize]);
         let n = (v[1] - v[0]).cross(v[2] - v[0]);
         let w = t.map(|i| {
@@ -644,11 +644,11 @@ mod tests {
         ] {
             let ball = uv_sphere(r, 16, 8);
             let moved = ball.vertices.iter().map(|v| *v + at).collect();
-            append(&mut mesh, &Mesh::new(moved, ball.triangles));
+            append(&mut mesh, &ball.with_vertices(moved));
         }
         // A cavity, whose winding is reversed.
         let mut hole = uv_sphere(1.5, 16, 8);
-        hole.triangles.iter_mut().for_each(|t| t.swap(1, 2));
+        hole.triangles_mut().iter_mut().for_each(|t| t.swap(1, 2));
         append(&mut mesh, &hole);
         mesh.vertices.iter_mut().for_each(|v| v.z += 3.3);
 
@@ -656,7 +656,7 @@ mod tests {
             let raster = Raster::new(std::slice::from_ref(&mesh), cell, 0.07).unwrap();
             let centre = raster.centre.extend(0.0);
             let moved = mesh.vertices.iter().map(|v| *v - centre).collect();
-            let shifted = [Mesh::new(moved, mesh.triangles.clone())];
+            let shifted = [mesh.with_vertices(moved)];
             let (w, h) = (raster.grid.width as usize, raster.grid.height as usize);
             let mut prev = vec![0u32; w * h];
             let mut seen = 0;

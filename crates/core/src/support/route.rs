@@ -615,10 +615,7 @@ pub(super) fn build(bvh: &Bvh, anchors: &[Anchor], p: &SupportParams) -> Support
 
     let unit = uv_sphere(1.0, sides.max(8) as usize, 6);
     for &(c, r) in &router.joints {
-        let ball = Mesh::new(
-            unit.vertices.iter().map(|v| *v * r + c).collect(),
-            unit.triangles.clone(),
-        );
+        let ball = unit.with_vertices(unit.vertices.iter().map(|v| *v * r + c).collect());
         append(&mut mesh, &ball);
     }
     for s in &router.struts {

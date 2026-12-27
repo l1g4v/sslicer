@@ -25,7 +25,7 @@ use crate::mesh::Mesh;
 /// and consistently wound.
 pub fn edge_defects(mesh: &Mesh) -> (usize, usize) {
     let mut edges: HashMap<(u32, u32), u32> = HashMap::new();
-    for t in &mesh.triangles {
+    for t in mesh.triangles.iter() {
         for k in 0..3 {
             *edges.entry((t[k], t[(k + 1) % 3])).or_default() += 1;
         }
@@ -105,7 +105,7 @@ pub(crate) fn shells(mesh: &Mesh) -> Vec<Vec<usize>> {
         i
     }
     let mut parent: Vec<u32> = (0..mesh.vertices.len() as u32).collect();
-    for t in &mesh.triangles {
+    for t in mesh.triangles.iter() {
         for k in 1..3 {
             let (a, b) = (root(&mut parent, t[0]), root(&mut parent, t[k]));
             parent[a as usize] = b;
@@ -159,7 +159,7 @@ pub(crate) fn submesh(mesh: &Mesh, tris: impl IntoIterator<Item = usize>) -> Mes
                 out.vertices.len() as u32 - 1
             })
         });
-        out.triangles.push(t);
+        out.triangles_mut().push(t);
     }
     out
 }

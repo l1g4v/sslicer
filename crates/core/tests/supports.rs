@@ -11,7 +11,7 @@ fn boxed(min: Vec3, max: Vec3) -> Mesh {
         .iter()
         .map(|v| min + (*v + Vec3::new(0.5, 0.5, 0.0)) * s)
         .collect();
-    Mesh::new(v, unit.triangles)
+    unit.with_vertices(v)
 }
 
 fn join(parts: &[Mesh]) -> Mesh {
@@ -49,7 +49,7 @@ fn floating() -> Mesh {
 
 /// Sphere cluster with 1 mm limbs.
 fn organic() -> Mesh {
-    let at = |m: Mesh, c: Vec3| Mesh::new(m.vertices.iter().map(|v| *v + c).collect(), m.triangles);
+    let at = |m: Mesh, c: Vec3| m.with_vertices(m.vertices.iter().map(|v| *v + c).collect());
     let hubs = [
         Vec3::new(0.0, 0.0, 8.0),
         Vec3::new(7.0, 2.0, 12.0),
@@ -148,7 +148,7 @@ fn acceptance_and_baseline_table() {
 /// A box with an inner box cut out by reversed winding.
 fn hollowed(inner_min: Vec3, inner_max: Vec3) -> Mesh {
     let mut inner = boxed(inner_min, inner_max);
-    inner.triangles.iter_mut().for_each(|t| t.swap(1, 2));
+    inner.triangles_mut().iter_mut().for_each(|t| t.swap(1, 2));
     join(&[
         boxed(Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 12.0)),
         inner,

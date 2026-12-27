@@ -315,7 +315,7 @@ fn seg_tri_dist(a: Vec3, b: Vec3, t: &[Vec3; 3]) -> f32 {
 pub fn append(mesh: &mut Mesh, other: &Mesh) {
     let base = mesh.vertices.len() as u32;
     mesh.vertices.extend_from_slice(&other.vertices);
-    mesh.triangles
+    mesh.triangles_mut()
         .extend(other.triangles.iter().map(|t| t.map(|i| i + base)));
 }
 
@@ -324,15 +324,15 @@ fn prism(mesh: &mut Mesh, bottom: &[Vec3], top: &[Vec3]) {
     let (base, n) = (mesh.vertices.len() as u32, bottom.len() as u32);
     mesh.vertices.extend_from_slice(bottom);
     mesh.vertices.extend_from_slice(top);
+    let tris = mesh.triangles_mut();
     for i in 0..n {
         let j = (i + 1) % n;
-        mesh.triangles.push([base + i, base + j, base + n + j]);
-        mesh.triangles.push([base + i, base + n + j, base + n + i]);
+        tris.push([base + i, base + j, base + n + j]);
+        tris.push([base + i, base + n + j, base + n + i]);
     }
     for i in 1..n - 1 {
-        mesh.triangles.push([base, base + i + 1, base + i]);
-        mesh.triangles
-            .push([base + n, base + n + i, base + n + i + 1]);
+        tris.push([base, base + i + 1, base + i]);
+        tris.push([base + n, base + n + i, base + n + i + 1]);
     }
 }
 

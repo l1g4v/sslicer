@@ -132,7 +132,7 @@ fn metrics(o: &Orientation) -> [f32; 4] {
 fn hull_facets(m: &Manifold) -> Vec<Vec3> {
     let hull = to_mesh(&m.hull());
     let mut facets = std::collections::HashMap::new();
-    for t in &hull.triangles {
+    for t in hull.triangles.iter() {
         let [a, b, c] = t.map(|i| hull.vertices[i as usize]);
         let cross = (b - a).cross(c - a);
         let key = (cross.normalize_or_zero() * 100.0).round().as_ivec3();
@@ -156,7 +156,7 @@ fn measure(mesh: &Mesh, rotation: Quat) -> Orientation {
         |(lo, hi), &v| (lo.min(v), hi.max(v)),
     );
     let mut support_area = 0.0;
-    for t in &mesh.triangles {
+    for t in mesh.triangles.iter() {
         let [a, b, c] = t.map(|i| verts[i as usize]);
         let cross = (b - a).cross(c - a);
         let on_plate = a.z.max(b.z).max(c.z) - min.z < 0.05;
@@ -165,7 +165,7 @@ fn measure(mesh: &Mesh, rotation: Quat) -> Orientation {
         }
     }
 
-    let rotated = Mesh::new(verts, mesh.triangles.clone());
+    let rotated = mesh.with_vertices(verts);
     let (mut peak, mut suction) = (0.0f64, 0.0f64);
     if let Ok(m) = solid(&rotated) {
         let mut below = CrossSection::empty();
