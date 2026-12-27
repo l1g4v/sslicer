@@ -61,7 +61,10 @@ Auto also has no collisions, weak layers or unrouted anchors on all five.
 - `auto` builds a lattice when at least 12 contacts are one cell above the raft; lower ones get trees.
 - A node takes 6 tips, or up to 16 where contacts are dense, before a tip falls back to a tree.
 - Lattice geometry is inferred; compare with Tango by eye.
-- Contacts that cannot be routed get no geometry at all, and are reported.
+- Contacts that cannot be routed, or lie over 2 mm off the part, get no geometry at all, and are
+  reported as unrouted.
+- A lattice node counts as held only by a path that goes down all the way to the raft. Tips on
+  other nodes move to trees.
 - `find_cups` warns about suction cups; they do not add to the load model.
 - Not done: prune pass, Euler buckling check, base perforation and
   non-hull base shapes, slot-angle variants, lattice grid rotation, painted regions (box only).
