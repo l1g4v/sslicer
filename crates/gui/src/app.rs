@@ -1125,6 +1125,7 @@ pub(crate) mod tests {
     use super::*;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
+    use sslicer_core::profile::Profile;
     use std::time::Instant;
 
     /// An app that keeps its profiles away from the user's own.
@@ -1488,5 +1489,171 @@ pub(crate) mod tests {
         // Built-in ones cannot be deleted.
         menu(&mut h, "Resin profile", "Delete resin");
         assert!(h.state().dialog.is_none());
+    }
+
+    /// Every feature together: beds, profiles, settings, inspector, holes,
+    /// save, reload and export.
+    #[test]
+    fn whole_job_survives_save_and_reload() {
+        let dir = std::env::temp_dir().join(format!("sslicer-gui-all-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("job.sslicer");
+        let harness = || {
+            Harness::builder()
+                .with_size([1280.0, 1600.0])
+                .build_ui_state(|ui, app: &mut App| app.show(ui), app())
+        };
+        let mut h = harness();
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        app.options.device = Device::Cpu;
+        let first = app
+            .edit(|p| Ok(p.add("a", sslicer_core::cube(20.0), 0)))
+            .unwrap();
+        click(&mut h, "+ Bed");
+        let app = h.state_mut();
+        assert_eq!(app.plate, 1);
+        let second = app
+            .edit(|p| Ok(p.add("b", sslicer_core::cube(10.0), 1)))
+            .unwrap();
+
+        // Profiles of its own: tests share one config folder.
+        let app = h.state_mut();
+        let other = app
+            .printers
+            .iter()
+            .find(|p| p.id != app.printer.id && p.is_builtin());
+        app.set_printer(other.unwrap().clone());
+        let fit = sslicer_core::profile::resins_for(&app.resins, &app.printer);
+        let resin = fit.into_iter().find(|r| !r.name.starts_with("Standard"));
+        app.resin = resin.unwrap().clone();
+        h.run_steps(2);
+
+        menu(&mut h, "Resin profile", "Duplicate resin");
+        type_number(&mut h, "Layer height", "0.1");
+        click(&mut h, "Save profile");
+        menu(&mut h, "Printer profile", "Edit printer");
+        type_number(&mut h, "Build height", "120");
+        click(&mut h, "Save profile");
+
+        // Settings, holes (two automatic, one removed, one by hand), supports.
+        let app = h.state_mut();
+        app.show_plate(0);
+        app.selected = Some(first);
+        app.params.sigma_film_kpa = 33.0;
+        app.hollow.wall = 1.5;
+        let opts = app.hollow;
+        app.edit(|p| p.hollow(first, &opts));
+        let mut holes = app.project.get(first).unwrap().holes.clone();
+        assert!(!holes.is_empty(), "{:?}", app.project.get(first));
+        holes.pop();
+        holes.push(sslicer_core::prep::hollow::DrainHole {
+            position: glam::Vec3::new(0.0, 0.0, 21.0),
+            direction: -glam::Vec3::Z,
+            diameter: 3.0,
+            depth: 4.0,
+        });
+        app.edit(|p| p.set_holes(first, holes.clone()));
+        app.generate_supports(&ctx, false);
+        wait(&mut h);
+        let app = h.state_mut();
+        app.toggle_inspect();
+        app.inspect_at(8.0);
+        assert!(app.inspected_z().is_some());
+
+        // Moving between beds keeps holes and supports, without stacking.
+        app.edit(|p| p.move_to_bed(first, 1));
+        assert_eq!(app.selected, None, "the part left this bed");
+        let (a, b) = (
+            app.project.get(first).unwrap(),
+            app.project.get(second).unwrap(),
+        );
+        assert_eq!(a.holes.len(), holes.len());
+        assert!(a.supports.is_some());
+        assert!(a.bounds().min.x >= b.bounds().max.x || a.bounds().max.x <= b.bounds().min.x);
+        app.edit(|p| p.move_to_bed(first, 0));
+
+        app.project_path = Some(file.clone());
+        app.save_project(&ctx, false);
+        wait(&mut h);
+        let before = h.state();
+        let (resin, printer, settings) = (
+            before.resin.clone(),
+            before.printer.clone(),
+            before.settings(),
+        );
+        let saved = before.project.clone();
+        assert_eq!(settings.support.sigma_film_kpa, 33.0);
+
+        let mut h = harness();
+        h.state_mut().options.device = Device::Cpu;
+        h.state_mut().import(&ctx, vec![file]);
+        wait(&mut h);
+        let app = h.state_mut();
+        assert_eq!(app.resin, resin);
+        assert_eq!(app.printer, printer);
+        assert!(app.settings() == settings);
+        assert_eq!(app.project.beds, saved.beds);
+        for old in &saved.items {
+            let new = app.project.get(old.id).unwrap();
+            assert_eq!((new.plate, new.holes.len()), (old.plate, old.holes.len()));
+            assert_eq!(new.supports.is_some(), old.supports.is_some());
+            assert!(new.bounds().min.distance(old.bounds().min) < 0.01);
+            assert!(new.bounds().max.distance(old.bounds().max) < 0.01);
+        }
+
+        // Both beds slice with the edited layer height and export.
+        for bed in 0..2 {
+            h.state_mut().show_plate(bed);
+            h.state_mut().slice(&ctx);
+            wait(&mut h);
+            let sliced = h.state().sliced.clone().expect("sliced");
+            assert_eq!(sliced.resin.layer_height, 0.1);
+            assert_eq!(sliced.printer.volume_mm[2], 120.0);
+            sliced
+                .export(&dir.join(format!("bed{bed}.goo")), false, &JobCtx::new())
+                .unwrap();
+        }
+        let app = h.state_mut();
+        app.export_path = dir.join("out.goo").display().to_string();
+        app.project.rename_bed(1, "bed 1").unwrap(); // Same file name as bed 0.
+        app.export_all_beds(&ctx);
+        wait(&mut h);
+        assert!(dir.join("out-Bed-1.stl").exists());
+        assert!(dir.join("out-bed-1-2.stl").exists());
+        h.state_mut().export_all_beds(&ctx);
+        wait(&mut h);
+        assert!(matches!(&h.state().notice, Some(Notice::Error(e)) if e.contains("overwrite")));
+
+        // A lower printer puts the part out of bounds.
+        let app = h.state_mut();
+        let mut low = app.printer.clone();
+        low.volume_mm[2] = 5.0;
+        app.set_printer(low);
+        app.show_plate(0);
+        app.slice(&ctx);
+        wait(&mut h);
+        assert!(h.state().sliced.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Saved by the build before beds, settings and holes.
+    #[test]
+    fn project_from_before_the_merge_opens() {
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/tests/fixtures/before-beds.sslicer");
+        let mut h = Harness::builder()
+            .with_size([1280.0, 800.0])
+            .build_ui_state(|ui, app: &mut App| app.show(ui), app());
+        let ctx = h.ctx.clone();
+        h.state_mut().import(&ctx, vec![file]);
+        wait(&mut h);
+        let app = h.state();
+        assert_eq!(app.project.plates(), 2);
+        assert_eq!(app.project.items.len(), 2);
+        assert_eq!(app.project.items[1].plate, 1);
+        assert!(app.project.items[0].supports.is_some());
+        assert_eq!(app.printer.id, "elegoo-mars-5-ultra");
+        assert!(!app.unsaved);
     }
 }

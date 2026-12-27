@@ -25,11 +25,13 @@ This makes three programs in `target/release`: `sslicer-gui`, `sslicer-mcp` and 
 5. **Slice**: check the layers. Areas that start in mid-air are circled in red. They and hollows that would act as suction cups are listed under "Check these".
 6. **Export**: save the print file.
 
+Beds: the Beds panel adds, renames, removes and switches build plates, and moves the selected part to another one (beside the parts there if it would overlap). Each bed is sliced and exported on its own; "Export all beds" writes one STL per bed. "Arrange" lays out the parts of all beds again, so arrange before sorting parts by hand. Modifier settings apply to the whole project and are saved with it; holes and supports stay with their part. Older projects open with their plates as beds; projects saved now need this version or newer.
+
 Before slicing, "Inspect inside" above the 3D view (or I) cuts the plate open at a height and shows that layer's cross-section. Drag the slider, type a height in mm, or use Up, Down, Page Up and Page Down. It changes only the view, never the model or the print file. Once the plate is sliced, the Slice step shows the finished layers instead.
 
 Holes: in the Prepare step, open "Hollow and drain holes", press "Place a hole" and click the surface. A white outline previews the hole; set diameter, depth or position, then "Apply hole". Click a listed hole (or its mouth in the view) to move, resize or delete it, also while inspecting inside. Holes, including the automatic drain holes, are saved with the project and can be removed to get the surface back. Applying a change removes the part's supports. Holes already present in an imported model are part of its surface and cannot be removed, and splitting a part makes its holes permanent. Projects with holes need this version or newer to open.
 
-Press F1 for keys and mouse controls. Undo is Ctrl+Z. Ctrl+S saves the project (`.sslicer`): parts, plates, editable supports, printer and resin.
+Press F1 for keys and mouse controls. Undo is Ctrl+Z. Ctrl+S saves the project (`.sslicer`): parts, beds, editable supports and holes, printer, resin and modifier settings.
 
 The same from a terminal:
 
@@ -73,7 +75,7 @@ On Linux and macOS its mode is set to 0700. `--allow-dir DIR` **replaces** the d
 
 ### Tools
 
-`list_profiles`, `import_model`, `inspect_scene`, `transform`, `orient`, `arrange`, `repair`, `hollow`, `add_drain_hole`, `split_plan`, `split_apply`, `generate_supports`, `edit_supports`, `check_islands`, `slice`, `export`, `save_project`, `open_project`, `remove_part`, `undo`.
+`list_profiles`, `import_model`, `inspect_scene`, `transform`, `orient`, `arrange`, `repair`, `hollow`, `add_drain_hole`, `split_plan`, `split_apply`, `generate_supports`, `edit_supports`, `check_islands`, `manage_beds`, `slice`, `export`, `save_project`, `open_project`, `remove_part`, `undo`.
 
 The scene lives in memory and is lost when the server stops, unless `save_project` was called. The desktop app opens the same files.
 
