@@ -100,7 +100,7 @@ Resin profiles: 3 generic presets (untested guesses) plus 144 published Elegoo, 
 
 UVtools 7.0.0 read sample files of each format correctly. Details: [docs/EXPORT.md](docs/EXPORT.md).
 
-**Your own profiles:** in the app, "Printer profile" and "Resin profile" edit, duplicate, create and delete them. Built-in profiles never change: editing one saves a copy, and "Reset to built-in" brings the original values back.
+**Your own profiles:** in the app, "Printer profile" and "Resin profile" edit, duplicate, create and delete them. Built-in profiles never change: editing one saves a copy, and "Reset to built-in" brings the original values back. The command line and the MCP server use them too.
 
 They are TOML files in `printers/` and `resins/` inside `~/.config/sslicer` (`%APPDATA%\sslicer` on Windows, or `$SSLICER_CONFIG_DIR`), which the MCP server reads too; the command line knows only the built-in ones. A file that reuses a built-in id or name is listed as a copy and no longer replaces it.
 

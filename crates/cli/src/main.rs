@@ -4,6 +4,7 @@
 //! selected printer and resin profiles and writes one grayscale PNG per layer.
 //! `sslicer profiles` lists the built-in profiles.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
@@ -33,11 +34,11 @@ enum Command {
         /// Model file: `.stl` (binary or ASCII), `.obj` or `.3mf`.
         model: PathBuf,
 
-        /// Built-in printer profile id (see `sslicer profiles`).
+        /// Printer profile id (see `sslicer profiles`).
         #[arg(long, default_value = "generic-4k")]
         printer: String,
 
-        /// Built-in resin profile name (see `sslicer profiles`).
+        /// Resin profile name (see `sslicer profiles`).
         #[arg(long, default_value = "Standard 50µm")]
         resin: String,
 
@@ -144,7 +145,7 @@ enum Command {
         /// Output directory for `part_NN.stl`.
         #[arg(long, short, default_value = "parts")]
         out: PathBuf,
-        /// Built-in printer profile id.
+        /// Printer profile id.
         #[arg(long, default_value = "generic-4k")]
         printer: String,
         /// Clearance to the build volume on every side, mm.
@@ -167,7 +168,7 @@ enum Command {
         repair: bool,
     },
 
-    /// List the built-in printer and resin profiles.
+    /// List the printer and resin profiles, built in and your own.
     Profiles {
         /// Only resins that suit this printer id.
         #[arg(long)]
@@ -182,6 +183,11 @@ enum Command {
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     if let Err(e) = run() {
+        // `sslicer profiles | head` closes the output early; that is no error.
+        let io = e.downcast_ref::<std::io::Error>();
+        if io.is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) {
+            return;
+        }
         eprintln!("error: {e}");
         std::process::exit(1);
     }
@@ -513,40 +519,48 @@ fn cmd_slice(
     Ok(())
 }
 
-/// Print the built-in printer and resin profiles.
+/// Print the printer and resin profiles, built in and the user's own.
 fn cmd_profiles(printer: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     let printer = printer.map(find_printer).transpose()?;
-    println!("Printers:");
-    for p in profile::builtin_printers() {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "Printers:")?;
+    for p in profile::printers() {
         if printer.as_ref().is_some_and(|q| q.id != p.id) {
             continue;
         }
-        println!(
+        writeln!(
+            out,
             "  {:<28} {:>5} x {:<5} px   {:.0} x {:.0} x {:.0} mm",
             p.id, p.px[0], p.px[1], p.volume_mm[0], p.volume_mm[1], p.volume_mm[2]
-        );
+        )?;
     }
-    let all = profile::builtin_resins();
+    let all = profile::resins();
     let resins = match &printer {
         Some(p) => profile::resins_for(&all, p),
         None => all.iter().collect(),
     };
-    println!("\nResins (--info NAME shows the source; none is tested on hardware):");
+    writeln!(
+        out,
+        "\nResins (--info NAME shows the source; none is tested on hardware):"
+    )?;
     for r in resins {
-        println!(
+        writeln!(
+            out,
             "  {:<72} {:>3} µm layer   {:.1}s exposure   {} bottom layers",
             r.label(),
             (r.layer_height * 1000.0).round() as u32,
             r.exposure,
             r.bottom_layers
-        );
+        )?;
     }
     Ok(())
 }
 
 fn cmd_resin_info(name: &str) -> Result<(), Box<dyn std::error::Error>> {
     let r = find_resin(name)?;
-    println!(
+    let mut out = std::io::stdout().lock();
+    writeln!(
+        out,
         "{}\n{} mm layer, {} s exposure, {} s bottom x {} layers, {} transition\n{}",
         r.label(),
         r.layer_height,
@@ -555,7 +569,7 @@ fn cmd_resin_info(name: &str) -> Result<(), Box<dyn std::error::Error>> {
         r.bottom_layers,
         r.transition_layers,
         r.info()
-    );
+    )?;
     Ok(())
 }
 
@@ -571,17 +585,17 @@ fn warn_resin(printer: &Printer, resin: &Resin) {
     }
 }
 
-/// Find a built-in printer by id or display name.
+/// Find a printer by id or display name.
 fn find_printer(id: &str) -> Result<Printer, Box<dyn std::error::Error>> {
-    profile::builtin_printers()
+    profile::printers()
         .into_iter()
         .find(|p| p.id == id || p.name == id)
         .ok_or_else(|| format!("unknown printer '{id}' (see `sslicer profiles`)").into())
 }
 
-/// Find a built-in resin by name.
+/// Find a resin by name.
 fn find_resin(name: &str) -> Result<Resin, Box<dyn std::error::Error>> {
-    profile::builtin_resins()
+    profile::resins()
         .into_iter()
         .find(|r| r.name == name)
         .ok_or_else(|| format!("unknown resin '{name}' (see `sslicer profiles`)").into())

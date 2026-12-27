@@ -16,7 +16,7 @@ Asked on Telegram 2026-12-26, no reply in 5 minutes, so these were used:
 | `prep::repair::repair(&Mesh, &RepairOptions)` | `(Mesh, RepairReport)` |
 | `prep::orient::auto_orient(&Mesh)` | up to 5 `Orientation { rotation, score, .. }`, best first |
 | `prep::arrange::arrange(&mut Scene, [x, y], gap)` | all placed, or error and no change |
-| `prep::hollow::hollow(&Mesh, &HollowOptions)` | `Hollowed { mesh, cavities, holes }` |
+| `prep::hollow::hollow(&Mesh, &HollowOptions, &JobCtx)` | `Hollowed { mesh, cavities, holes }` |
 | `prep::hollow::drill(&Mesh, &[DrainHole])` | manual holes |
 | `prep::split::plane_cut(&Mesh, Plane)` | capped pieces, negative side first |
 | `prep::split::plan_split(&Mesh, &SplitOptions)` | `SplitPlan { cuts, parts (preview), connectors, pegs, score }` |
