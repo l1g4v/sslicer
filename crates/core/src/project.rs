@@ -790,7 +790,7 @@ pub struct Sliced {
     pub printer: Printer,
     /// Resin profile used.
     pub resin: Resin,
-    /// Backend, timing and layer count.
+    /// Timing and layer count.
     pub stats: SliceStats,
     /// Resin volume, millilitres.
     pub volume_ml: f32,

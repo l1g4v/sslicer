@@ -73,13 +73,6 @@ pub enum Error {
         id: usize,
     },
 
-    /// GPU slicing was requested but no adapter could be created.
-    #[error("GPU slicing is not available: {reason}")]
-    NoGpuAdapter {
-        /// Why no adapter was found.
-        reason: String,
-    },
-
     /// An export was refused or failed (bad profile, mismatched layers, ...).
     #[error("export failed: {0}")]
     Export(String),
@@ -108,10 +101,6 @@ pub enum Error {
     /// The job was cancelled by the user.
     #[error("cancelled")]
     Cancelled,
-
-    /// A wgpu operation failed during GPU slicing.
-    #[error("GPU slicing failed: {0}")]
-    Gpu(String),
 }
 
 /// Problems found while validating a [`Mesh`](crate::mesh::Mesh).

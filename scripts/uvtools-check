@@ -42,9 +42,9 @@ cases = [("goo", "elegoo-mars-5-ultra", "goo", 0), ("ctb4", "elegoo-mars-2-pro",
 failed = False
 for name, printer, ext, tolerance in cases:
     out = work / f"{name}.{ext}"
-    run(cli, "export", model, "--printer", printer, "--device", "cpu", "-o", out)
+    run(cli, "export", model, "--printer", printer, "-o", out)
     ref = work / f"{name}-ref"
-    run(cli, "slice", model, "--printer", printer, "--device", "cpu", "-o", ref)
+    run(cli, "slice", model, "--printer", printer, "-o", ref)
     (work / f"{name}-properties.txt").write_text(run("uvtools", "--cmd", "print-properties", out))
     got = work / f"{name}-uvtools"
     run("uvtools", "--cmd", "extract", out, got)

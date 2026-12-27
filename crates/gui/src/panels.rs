@@ -16,7 +16,7 @@ use sslicer_core::prep::repair::RepairOptions;
 use sslicer_core::prep::split::{PegOptions, SplitSettings};
 use sslicer_core::project::Settings;
 use sslicer_core::support::{Cross, Mode, Preset, SupportParams};
-use sslicer_core::{Device, SliceGrid, Transform};
+use sslicer_core::{SliceGrid, Transform};
 
 use crate::app::{ACCENT, App, BAD, Notice, ProblemKind, STEPS, Step, Tool, WARN};
 use crate::layer;
@@ -1842,27 +1842,6 @@ impl App {
     fn slice_step(&mut self, ui: &mut Ui, _ctx: &Context) {
         heading(ui, "Slice");
         let mut stale = false;
-        Grid::new("slice").num_columns(2).show(ui, |ui| {
-            let l = ui.label("Slice on");
-            ComboBox::from_id_salt("device")
-                .selected_text(match self.options.device {
-                    Device::Auto => "Automatic",
-                    Device::Gpu => "Graphics card",
-                    Device::Cpu => "Processor",
-                })
-                .show_ui(ui, |ui| {
-                    for (d, name) in [
-                        (Device::Auto, "Automatic"),
-                        (Device::Gpu, "Graphics card"),
-                        (Device::Cpu, "Processor"),
-                    ] {
-                        ui.selectable_value(&mut self.options.device, d, name);
-                    }
-                })
-                .response
-                .labelled_by(l.id);
-            ui.end_row();
-        });
         ui.collapsing("Advanced", |ui| {
             ui.horizontal(|ui| {
                 ui.label("Edge smoothing");
@@ -1907,7 +1886,6 @@ impl App {
                     "Sliced in",
                     format!("{:.1} s", s.stats.duration.as_secs_f32()),
                 ),
-                ("Sliced on", s.stats.backend.description()),
             ] {
                 ui.label(name);
                 ui.add(egui::Label::new(value).wrap());

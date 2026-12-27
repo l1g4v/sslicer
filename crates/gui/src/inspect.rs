@@ -375,10 +375,7 @@ mod tests {
         project.add("cube", cube(3.02), 0);
         let mut resin = profile::builtin_resins()[0].clone();
         resin.layer_height = 0.1;
-        let opts = sslicer_core::SliceOptions {
-            device: sslicer_core::Device::Cpu,
-            antialias: 1,
-        };
+        let opts = sslicer_core::SliceOptions { antialias: 1 };
         let printer = &profile::builtin_printers()[0];
         let sliced = project
             .slice(0, printer, &resin, &opts, &sslicer_core::JobCtx::new())

@@ -4169,7 +4169,6 @@ dependencies = [
 name = "sslicer-core"
 version = "0.1.0"
 dependencies = [
- "bytemuck",
  "chrono",
  "common",
  "ctb_format",
@@ -4179,7 +4178,6 @@ dependencies = [
  "log",
  "manifold3d",
  "png",
- "pollster",
  "quick-xml 0.42.0",
  "rayon",
  "serde",
@@ -4187,7 +4185,6 @@ dependencies = [
  "thiserror 2.0.24",
  "tobj",
  "toml",
- "wgpu",
  "zip",
 ]
 

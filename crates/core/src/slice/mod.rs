@@ -13,13 +13,11 @@
 //! - Layers are streamed to the caller's sink in order; the whole uncompressed
 //!   stack is never held in memory.
 //!
-//! Backends: a multithreaded CPU rasterizer (rayon) and a GPU rasterizer
-//! (wgpu compute). [`Device`] selects auto / gpu / cpu; auto means the CPU,
-//! which was several times faster in every measured case.
+//! Layers are made on all processor cores (rayon). A graphics card version was
+//! removed: it was 13 to 60 times slower on large parts.
 
 pub mod cpu;
 pub mod geometry;
-pub mod gpu;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,25 +33,10 @@ use crate::scene::Scene;
 
 pub use geometry::Segment;
 
-/// Which device to slice on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Device {
-    /// The faster one: the CPU.
-    #[default]
-    Auto,
-    /// Require the GPU; [`Error::NoGpuAdapter`] when none is available.
-    Gpu,
-    /// Multithreaded CPU only.
-    Cpu,
-}
-
 /// Slicing options.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SliceOptions {
-    /// Device selection (see [`Device`]).
-    pub device: Device,
     /// Anti-aliasing level: number of sub-scanlines per pixel row.
     /// One of 1, 2, 4 or 8. Level 1 thresholds coverage at 50 % (binary).
     pub antialias: u32,
@@ -61,10 +44,7 @@ pub struct SliceOptions {
 
 impl Default for SliceOptions {
     fn default() -> Self {
-        SliceOptions {
-            device: Device::Auto,
-            antialias: 4,
-        }
+        SliceOptions { antialias: 4 }
     }
 }
 
@@ -72,7 +52,7 @@ impl SliceOptions {
     /// Validate the options, returning a clear error for bad input.
     pub fn validate(&self) -> Result<(), Error> {
         if !matches!(self.antialias, 1 | 2 | 4 | 8) {
-            return Err(Error::Gpu(format!(
+            return Err(Error::Prep(format!(
                 "invalid anti-aliasing level {}; expected 1, 2, 4 or 8",
                 self.antialias
             )));
@@ -163,31 +143,11 @@ impl Layer {
     }
 }
 
-/// Which backend actually ran, and on what device.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Backend {
-    /// Multithreaded CPU; `String` describes the thread pool, e.g. "cpu (8 threads)".
-    Cpu(String),
-    /// GPU; `String` is the adapter name from wgpu.
-    Gpu(String),
-}
-
-impl Backend {
-    /// Human-readable device description (for logs and benchmark output).
-    pub fn description(&self) -> String {
-        match self {
-            Backend::Cpu(d) | Backend::Gpu(d) => d.clone(),
-        }
-    }
-}
-
 /// Results of a slicing job.
 #[derive(Debug, Clone)]
 pub struct SliceStats {
     /// Number of layers produced (0 for an empty scene).
     pub layer_count: u32,
-    /// Backend that ran and the device it used.
-    pub backend: Backend,
     /// Wall-clock slicing time.
     pub duration: std::time::Duration,
     /// Triangles across all scene objects.
@@ -406,22 +366,10 @@ where
     let triangles = scene.total_triangles();
 
     let (first, count) = layer_grid(scene, resin).unwrap_or((0, 0));
-    let (backend, layer_count) = match opts.device {
-        Device::Gpu => {
-            let g = gpu::GpuContext::new()?;
-            let n = g.slice_stream(&meshes, &grid, resin, opts, ctx, first, count, sink)?;
-            (Backend::Gpu(g.adapter_name()), n)
-        }
-        Device::Auto | Device::Cpu => {
-            let name = format!("cpu ({} threads)", rayon::current_num_threads());
-            let n = cpu::slice_stream(&meshes, &grid, resin, opts, ctx, first, count, sink)?;
-            (Backend::Cpu(name), n)
-        }
-    };
+    let layer_count = cpu::slice_stream(&meshes, &grid, resin, opts, ctx, first, count, sink)?;
 
     Ok(SliceStats {
         layer_count,
-        backend,
         duration: start.elapsed(),
         triangles,
     })

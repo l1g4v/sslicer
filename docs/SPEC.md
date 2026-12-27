@@ -292,10 +292,7 @@ The volume, contact and time limits are targets **[choice]**. If one cannot be m
 - **Fill rule: non-zero winding** over all shells. This merges overlapping parts, supports and base with no boolean step. A cavity is an inner shell with reversed winding.
 - **Grey:** 8-bit coverage. The CPU reference uses exact horizontal coverage and 8 sub-scanlines per pixel. AA levels 1, 2, 4, 8 select the sub-scanline count; level 1 thresholds at 50 %.
 - **CPU:** scanline per layer, parallel over layers with `rayon`. Looks only at the triangles near a layer and the pixels on an edge, and writes runs directly.
-- **GPU:** `wgpu`, orthographic view, accumulate +1/-1 per facing for surfaces beyond the slice plane, non-zero = solid. Use tiles of at most 8192 px and read back per tile.
-- **Adapter:** request `HighPerformance`. On this laptop that returned the GTX 1650 Ti, with a 32768 px texture limit; the Intel iGPU allows 16384 [tested]. Request the limits explicitly, since wgpu defaults are lower.
-- **Choice:** `--device auto|gpu|cpu`. `auto` is the CPU, which was faster in every test (3.4 s against 80 s for 2365 layers at 8K). `gpu` without an adapter, or with a card that fails midway, is an error.
-- **CPU vs GPU tolerance:** layer area within 0.1 % or 2 pixels per edge row, whichever is larger; mean absolute grey difference at most 1.0; fully interior and exterior pixels identical.
+- **No GPU slicing:** a `wgpu` compute version existed until 2026-12-27. It was 13 to 60 times slower than the CPU on large parts (80 s against 3.4 s for 2365 layers at 8K), so it was removed.
 - **Memory:** a 15120×6230 layer is 94 MB raw. Stream through a bounded channel and keep only run-length encoded layers.
 
 ## 6. Export formats
@@ -389,7 +386,7 @@ Versions, licenses and minimum Rust versions are from crates.io on 2026-12-26 [3
 | 2D polygons | `i_overlay` 9 | MIT/Apache-2.0 | Offsets, unions, raft outlines |
 | 3D booleans, plane split, hull | `manifold3d` 0.5 | Apache-2.0 | `split_by_plane`, `status`, `volume` [38]. C++ library: the build needs network, git, CMake and a C++ compiler |
 | Iso-surface for hollowing | `fast-surface-nets` 0.2 | MIT/Apache-2.0 | Pulls its own `glam` 0.29; pass plain arrays across the boundary |
-| GPU | `wgpu` **30** | MIT/Apache-2.0 | **Not 31.** `eframe` 0.38 uses 30, and sharing a device needs the same version |
+| 3D view | `wgpu` 30 | MIT/Apache-2.0 | Comes with `eframe` 0.38; not a dependency of the core |
 | GUI | `eframe`/`egui` 0.38 | MIT/Apache-2.0 | |
 | File dialogs | `rfd` 0.18 | MIT | |
 | MCP | `rmcp` 3.17, features `server`, `transport-io` | Apache-2.0 | Official SDK [39] |

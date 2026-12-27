@@ -151,7 +151,7 @@ async fn full_workflow() {
     let r = call(
         &client,
         "slice",
-        json!({ "printer": printer, "resin": "Draft 100µm", "device": "cpu" }),
+        json!({ "printer": printer, "resin": "Draft 100µm" }),
     )
     .await
     .unwrap();

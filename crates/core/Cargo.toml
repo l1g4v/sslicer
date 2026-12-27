@@ -1,6 +1,6 @@
 [package]
 name = "sslicer-core"
-description = "Shared Rust core for the sslicer SLA printer slicer: mesh import, scene model, and CPU/GPU slicing engine."
+description = "Shared Rust core for the sslicer SLA printer slicer: mesh import, scene model, and slicing engine."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,11 +15,8 @@ toml = { workspace = true }
 stl_io = { workspace = true }
 tobj = { workspace = true }
 quick-xml = { workspace = true }
-bytemuck = { workspace = true }
-wgpu = { workspace = true }
 rayon = { workspace = true }
 log = { workspace = true }
-pollster = { workspace = true }
 manifold3d = { workspace = true }
 common = { workspace = true }
 ctb_format = { workspace = true }

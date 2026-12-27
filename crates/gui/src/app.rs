@@ -16,7 +16,7 @@ use sslicer_core::prep::repair::RepairOptions;
 use sslicer_core::prep::split::{SplitPlan, SplitSettings};
 use sslicer_core::project::{EXTENSION, Item, Project, Settings, Setup, Sliced, Supported};
 use sslicer_core::support::{Preset, SupportParams, SupportSet};
-use sslicer_core::{Device, JobCtx, Mesh, Printer, Resin, SliceOptions, profile};
+use sslicer_core::{JobCtx, Mesh, Printer, Resin, SliceOptions, profile};
 
 use crate::camera::Camera;
 use crate::holes::HoleDraft;
@@ -224,10 +224,7 @@ impl App {
             draft: None,
             anchors: BTreeSet::new(),
             hole: None,
-            options: SliceOptions {
-                device: Device::Auto,
-                antialias: 4,
-            },
+            options: SliceOptions::default(),
             sliced: None,
             layer: 0,
             layer_texture: None,
@@ -1329,7 +1326,6 @@ pub(crate) mod tests {
             .with_size([1280.0, 800.0])
             .build_ui_state(|ui, app: &mut App| app.show(ui), {
                 let mut app = app();
-                app.options.device = Device::Cpu;
                 app.printer.px = [1704, 864]; // Coarser, so the test is fast.
                 app.resin.layer_height = 0.1;
                 app
@@ -1756,7 +1752,6 @@ pub(crate) mod tests {
             .with_size(size)
             .build_ui_state(|ui, app: &mut App| app.show(ui), app());
         let app = h.state_mut();
-        app.options.device = Device::Cpu;
         app.printer.px = [1704, 864];
         app.resin.layer_height = 0.1;
         app.selected = app.edit(|p| Ok(p.add("table", table(), 0)));
@@ -2162,7 +2157,6 @@ pub(crate) mod tests {
         let mut h = harness();
         let ctx = h.ctx.clone();
         let app = h.state_mut();
-        app.options.device = Device::Cpu;
         let first = app
             .edit(|p| Ok(p.add("a", sslicer_core::cube(20.0), 0)))
             .unwrap();
@@ -2242,7 +2236,6 @@ pub(crate) mod tests {
         assert_eq!(settings.support.sigma_film_kpa, 33.0);
 
         let mut h = harness();
-        h.state_mut().options.device = Device::Cpu;
         h.state_mut().import(&ctx, vec![file]);
         wait(&mut h);
         let app = h.state_mut();

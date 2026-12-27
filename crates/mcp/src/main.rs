@@ -28,7 +28,7 @@ use sslicer_core::prep::split::{PegOptions, SplitOptions, SplitPlan};
 use sslicer_core::prep::volume;
 use sslicer_core::project::{EXTENSION, Item, Project, Settings, Setup, Sliced};
 use sslicer_core::support::{self, Region, SupportParams, geom};
-use sslicer_core::{Device, JobCtx, Mesh, Printer, Resin, SliceOptions, Transform, profile};
+use sslicer_core::{JobCtx, Mesh, Printer, Resin, SliceOptions, Transform, profile};
 use tokio::sync::Mutex;
 
 use sandbox::Sandbox;
@@ -292,8 +292,6 @@ struct SliceArgs {
     /// Plate to slice (default 0).
     #[serde(default)]
     plate: usize,
-    /// "auto" (default, the faster one: CPU), "gpu" or "cpu".
-    device: Option<String>,
     /// 1, 2, 4 (default) or 8.
     antialias: Option<u32>,
     /// Overrides the resin's layer height, mm.
@@ -976,12 +974,6 @@ impl Server {
             resin.bottom_exposure = a.bottom_exposure_s.unwrap_or(resin.bottom_exposure);
             resin.bottom_layers = a.bottom_layers.unwrap_or(resin.bottom_layers);
             let opts = SliceOptions {
-                device: match a.device.as_deref().unwrap_or("auto") {
-                    "auto" => Device::Auto,
-                    "gpu" => Device::Gpu,
-                    "cpu" => Device::Cpu,
-                    other => return Err(format!("unknown device '{other}'")),
-                },
                 antialias: a.antialias.unwrap_or(4),
             };
             if !matches!(opts.antialias, 1 | 2 | 4 | 8) {
@@ -998,7 +990,6 @@ impl Server {
                 "layer_height_mm": s.resin.layer_height,
                 "resin_ml": s.volume_ml,
                 "estimated_minutes": (s.seconds / 60.0).round(),
-                "device": s.stats.backend.description(),
                 "slicing_seconds": s.stats.duration.as_secs_f32(),
                 "islands": islands_json(&s.islands),
                 "suction_cups": cups_json(&s.cups),

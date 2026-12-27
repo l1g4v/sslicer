@@ -3,7 +3,7 @@
 use common::serde::SliceDeserializer;
 use sslicer_core::export::export;
 use sslicer_core::profile::{Format, Printer, Profile, Resin, printers, resins, resins_for};
-use sslicer_core::slice::{Device, JobCtx, SliceOptions};
+use sslicer_core::slice::{JobCtx, SliceOptions};
 use sslicer_core::{Scene, cube};
 
 /// One test, because the folder is set for the whole process.
@@ -157,10 +157,7 @@ fn edited_values_reach_the_file(dir: &std::path::Path) {
     let mut scene = Scene::new();
     scene.add("cube", cube(4.0));
     let path = dir.join("out.goo");
-    let opts = SliceOptions {
-        device: Device::Cpu,
-        antialias: 1,
-    };
+    let opts = SliceOptions { antialias: 1 };
     export(
         &scene,
         &p,

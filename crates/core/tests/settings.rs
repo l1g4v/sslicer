@@ -32,6 +32,14 @@ fn defaults_keep_the_old_values() {
     assert_eq!(s.slice.antialias, 4);
 }
 
+/// Projects saved before graphics card slicing was removed name a device.
+#[test]
+fn a_saved_slicing_device_is_ignored() {
+    let old = "[slice]\ndevice = \"gpu\"\nantialias = 8";
+    let s: Settings = toml::from_str(old).unwrap();
+    assert_eq!(s.slice.antialias, 8);
+}
+
 #[test]
 fn invalid_and_conflicting_values_are_rejected() {
     let bad = |f: &dyn Fn(&mut Settings), needle: &str| {

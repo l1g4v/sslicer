@@ -7,7 +7,7 @@ use common::serde::SliceDeserializer;
 use sslicer_core::prep::history::History;
 use sslicer_core::prep::split::SplitOptions;
 use sslicer_core::project::{Project, Setup};
-use sslicer_core::slice::{Device, JobCtx, SliceOptions};
+use sslicer_core::slice::{JobCtx, SliceOptions};
 use sslicer_core::support::{SupportParams, geom};
 use sslicer_core::{Error, Mesh, Printer, Resin, Transform, cube, export_stl, profile};
 
@@ -53,10 +53,7 @@ fn resin() -> Resin {
     profile::builtin_resins()[0].clone()
 }
 
-const CPU: SliceOptions = SliceOptions {
-    device: Device::Cpu,
-    antialias: 4,
-};
+const CPU: SliceOptions = SliceOptions { antialias: 4 };
 
 #[test]
 fn import_support_slice_export_decode() {

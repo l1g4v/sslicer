@@ -24,7 +24,6 @@ quick-xml = { version = "0.42", features = ["serialize"] }
 # GPU buffer packing
 bytemuck = { version = "1", features = ["derive"] }
 # Slicing
-wgpu = "30"
 rayon = "1"
 log = "0.4"
 pollster = "1"

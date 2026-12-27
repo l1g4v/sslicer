@@ -3,20 +3,17 @@
 //! `sslicer slice <model>` imports an STL / OBJ / 3MF file, slices it at the
 //! selected printer and resin profiles and writes one grayscale PNG per layer.
 //! `sslicer profiles` lists the built-in profiles.
-//!
-//! The selected backend (GPU adapter or CPU thread pool) is logged, and
-//! `--benchmark` additionally times dedicated CPU and GPU passes.
 
 use std::path::{Path, PathBuf};
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 use image::GrayImage;
 
 use sslicer_core::prep::hollow::{HollowOptions, hollow};
 use sslicer_core::prep::repair::{RepairOptions, repair};
 use sslicer_core::prep::split::{PegOptions, SplitOptions, apply_split, plan_split};
 use sslicer_core::prep::volume;
-use sslicer_core::slice::{Device, JobCtx, SliceOptions};
+use sslicer_core::slice::{JobCtx, SliceOptions};
 use sslicer_core::support::{self, Mode, Preset, Region, SupportParams, SupportSet, Surface, geom};
 use sslicer_core::{Mesh, Printer, Resin, Scene, SliceGrid, export_stl, import_scene};
 use sslicer_core::{export, profile};
@@ -36,10 +33,6 @@ enum Command {
         /// Model file: `.stl` (binary or ASCII), `.obj` or `.3mf`.
         model: PathBuf,
 
-        /// Slicing device. `auto` takes the faster one, the CPU.
-        #[arg(long, value_enum, default_value = "auto")]
-        device: DeviceArg,
-
         /// Built-in printer profile id (see `sslicer profiles`).
         #[arg(long, default_value = "generic-4k")]
         printer: String,
@@ -55,10 +48,6 @@ enum Command {
         /// Anti-aliasing sub-scanlines per pixel row: 1, 2, 4 or 8.
         #[arg(long, default_value = "4")]
         antialias: u32,
-
-        /// Also run dedicated CPU and GPU passes and report timings.
-        #[arg(long)]
-        benchmark: bool,
     },
 
     /// Slice a model and write a printer file (.goo, .ctb, .sl1, .sl1s).
@@ -77,10 +66,6 @@ enum Command {
         /// Resin profile name.
         #[arg(long, default_value = "Standard 50µm")]
         resin: String,
-
-        /// Slicing device.
-        #[arg(long, value_enum, default_value = "auto")]
-        device: DeviceArg,
 
         /// Anti-aliasing: 1, 2, 4 or 8.
         #[arg(long, default_value = "4")]
@@ -194,26 +179,6 @@ enum Command {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-enum DeviceArg {
-    /// The faster one: the CPU.
-    Auto,
-    /// Multithreaded CPU only.
-    Cpu,
-    /// Require the GPU.
-    Gpu,
-}
-
-impl DeviceArg {
-    fn to_device(self) -> Device {
-        match self {
-            DeviceArg::Auto => Device::Auto,
-            DeviceArg::Cpu => Device::Cpu,
-            DeviceArg::Gpu => Device::Gpu,
-        }
-    }
-}
-
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     if let Err(e) = run() {
@@ -226,19 +191,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     match Cli::parse().command {
         Command::Slice {
             model,
-            device,
             printer,
             resin,
             out,
             antialias,
-            benchmark,
-        } => cmd_slice(&model, device, &printer, &resin, &out, antialias, benchmark),
+        } => cmd_slice(&model, &printer, &resin, &out, antialias),
         Command::Export {
             model,
             out,
             printer,
             resin,
-            device,
             antialias,
             overwrite,
         } => {
@@ -246,10 +208,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let printer = find_printer(&printer)?;
             let resin = find_resin(&resin)?;
             warn_resin(&printer, &resin);
-            let opts = SliceOptions {
-                device: device.to_device(),
-                antialias,
-            };
+            let opts = SliceOptions { antialias };
             let format = export::format_for_path(&printer, &out)?;
             let stats = export::export(
                 &scene,
@@ -497,12 +456,10 @@ fn load_mesh(path: &Path, fix: bool) -> Result<Mesh, Box<dyn std::error::Error>>
 #[allow(clippy::too_many_arguments)]
 fn cmd_slice(
     model: &Path,
-    device: DeviceArg,
     printer_id: &str,
     resin_id: &str,
     out: &Path,
     antialias: u32,
-    benchmark: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let scene: Scene = import_scene(model)?;
     if scene.is_empty() {
@@ -513,7 +470,7 @@ fn cmd_slice(
     warn_resin(&printer, &resin);
 
     log::info!(
-        "slicing {} ({} triangles, {} object(s)) on '{}' @ {}µm, device={device:?}",
+        "slicing {} ({} triangles, {} object(s)) on '{}' @ {}µm",
         model.display(),
         scene.total_triangles(),
         scene.len(),
@@ -523,10 +480,7 @@ fn cmd_slice(
 
     std::fs::create_dir_all(out)?;
     let grid = SliceGrid::from_printer(&printer);
-    let opts = SliceOptions {
-        device: device.to_device(),
-        antialias,
-    };
+    let opts = SliceOptions { antialias };
 
     let mut written = 0u32;
     let stats = sslicer_core::slice(
@@ -548,58 +502,13 @@ fn cmd_slice(
         },
     )?;
 
-    println!(
-        "wrote {} layers to {} — backend: {}",
-        stats.layer_count,
-        out.display(),
-        stats.backend.description()
-    );
+    println!("wrote {} layers to {}", stats.layer_count, out.display());
     log::info!(
-        "sliced {} layers ({} triangles) on {} in {:.3}s",
+        "sliced {} layers ({} triangles) in {:.3}s",
         stats.layer_count,
         stats.triangles,
-        stats.backend.description(),
         stats.duration.as_secs_f64()
     );
-
-    if benchmark {
-        benchmark_passes(&scene, &printer, &resin, antialias)?;
-    }
-    Ok(())
-}
-
-/// Time dedicated CPU and GPU slicing passes and print a comparison.
-fn benchmark_passes(
-    scene: &Scene,
-    printer: &Printer,
-    resin: &Resin,
-    antialias: u32,
-) -> Result<(), Box<dyn std::error::Error>> {
-    println!(
-        "\nbenchmark (antialias {antialias}, {} triangles):",
-        scene.total_triangles()
-    );
-    for (label, dev) in [("cpu", Device::Cpu), ("gpu", Device::Gpu)] {
-        let opts = SliceOptions {
-            device: dev,
-            antialias,
-        };
-        match sslicer_core::slice(
-            scene,
-            printer,
-            resin,
-            &opts,
-            &JobCtx::new(),
-            &mut |_layer| -> Result<(), Box<dyn std::error::Error>> { Ok(()) },
-        ) {
-            Ok(stats) => println!(
-                "  {label:>3}: {:>8.3}s  {}",
-                stats.duration.as_secs_f64(),
-                stats.backend.description()
-            ),
-            Err(e) => println!("  {label:>3}: failed ({e})"),
-        }
-    }
     Ok(())
 }
 

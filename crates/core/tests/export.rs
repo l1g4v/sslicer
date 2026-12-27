@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use common::serde::SliceDeserializer;
 use sslicer_core::export::{Writer, export, format_for_path};
 use sslicer_core::profile::{Format, builtin_printers, builtin_resins};
-use sslicer_core::slice::{Device, JobCtx, Layer, SliceOptions};
+use sslicer_core::slice::{JobCtx, Layer, SliceOptions};
 use sslicer_core::{Error, Printer, Resin, Scene, cube};
 
 /// Small screen so the test is fast.
@@ -209,10 +209,7 @@ fn bad_input_is_refused() {
 #[test]
 fn failed_export_leaves_nothing_and_keeps_old_file() {
     let (p, r) = (printer(Format::Goo), resin());
-    let opts = SliceOptions {
-        device: Device::Cpu,
-        antialias: 1,
-    };
+    let opts = SliceOptions { antialias: 1 };
     let path = tmp("keep.goo");
     std::fs::write(&path, "old").unwrap();
     let mut scene = Scene::new();

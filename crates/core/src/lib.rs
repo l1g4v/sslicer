@@ -14,7 +14,7 @@
 //!   profiles, plus built-in defaults.
 //! - [`slice`] — the slicing engine. [`slice::slice`] streams run-length-encoded
 //!   grey [`Layer`](slice::Layer)s at printer resolution with anti-aliasing,
-//!   on the CPU, or on the GPU (wgpu) when asked.
+//!   on all processor cores.
 //! - [`project`] — parts, supports and plates: the document behind the GUI and
 //!   the MCP server.
 //! - [`export`] — `.goo`, `.ctb`, `.sl1` print files (see `docs/EXPORT.md`).
@@ -75,4 +75,4 @@ pub use mesh::import::{import_3mf, import_obj, import_scene, import_stl};
 pub use mesh::primitives::{cube, hollow_box, uv_sphere};
 pub use profile::{Printer, Resin};
 pub use scene::{Scene, SceneObject, Transform};
-pub use slice::{Backend, Device, JobCtx, Layer, Run, SliceGrid, SliceOptions, SliceStats, slice};
+pub use slice::{JobCtx, Layer, Run, SliceGrid, SliceOptions, SliceStats, slice};

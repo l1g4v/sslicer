@@ -104,11 +104,9 @@ UVtools 7.0.0 read sample files of each format correctly. Details: [docs/EXPORT.
 
 They are TOML files in `printers/` and `resins/` inside `~/.config/sslicer` (`%APPDATA%\sslicer` on Windows, or `$SSLICER_CONFIG_DIR`), which the MCP server reads too; the command line knows only the built-in ones. A file that reuses a built-in id or name is listed as a copy and no longer replaces it.
 
-## Processor or graphics card
+## Speed and graphics
 
-"Automatic" slices on the processor. "Graphics card" uses Vulkan, Metal or DirectX 12 and gives an error when there is no usable card; single layers too complex for it are still made on the processor. The result shows what was used.
-
-The card was slower in every test: 2365 layers for an 8K screen took 80 s on a GTX 1650 Ti and 3.4 s on an i7-10750H processor.
+Slicing runs on all processor cores: 2365 layers for an 8K screen take about 3.4 s on a 6-core i7-10750H.
 
 The desktop app needs a graphics driver to open its window. The command line and MCP server do not.
 

@@ -137,7 +137,7 @@ pub fn render(sliced: &Sliced, index: usize, view: View, [w, h]: [usize; 2]) -> 
 mod tests {
     use super::*;
     use sslicer_core::project::Project;
-    use sslicer_core::{Device, JobCtx, SliceOptions, cube, profile};
+    use sslicer_core::{JobCtx, SliceOptions, cube, profile};
 
     #[test]
     fn section_shows_cavity_and_wall() {
@@ -179,10 +179,7 @@ mod tests {
             .unwrap();
         let mut resin = profile::builtin_resins()[0].clone();
         resin.layer_height = 0.3;
-        let opts = SliceOptions {
-            device: Device::Cpu,
-            antialias: 4,
-        };
+        let opts = SliceOptions { antialias: 4 };
         let sliced = project
             .slice(0, &printer, &resin, &opts, &JobCtx::new())
             .unwrap();

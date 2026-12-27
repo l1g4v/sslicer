@@ -1,32 +1,19 @@
 //! Integration tests for the sslicer-core slicing engine.
 //!
-//! These verify the acceptance criteria:
-//! - sliced area of a cube, a sphere and a hollow object matches the analytic
-//!   value (within a rasterisation tolerance), and
-//! - CPU and GPU output agree within a documented tolerance.
-//!
-//! GPU tests skip cleanly (and pass) when no wgpu adapter is available, so the
-//! suite is green on machines without a GPU.
+//! The sliced area of a cube, a sphere and a hollow object must match the
+//! analytic value within a rasterisation tolerance.
 
 use sslicer_core::Error;
 use sslicer_core::profile::{self, Printer, Resin};
 use sslicer_core::scene::Scene;
-use sslicer_core::slice::{Device, JobCtx, SliceOptions, slice};
+use sslicer_core::slice::{JobCtx, SliceOptions, slice};
 
 /// Per-layer summary: (covered area in mm², mean grey 0-255).
 type Summary = (f32, f32);
 
-/// Slice `scene` on the given device and collect a per-layer summary.
-fn slice_summaries(
-    scene: &Scene,
-    printer: &Printer,
-    resin: &Resin,
-    device: Device,
-) -> Vec<Summary> {
-    let opts = SliceOptions {
-        device,
-        antialias: 4,
-    };
+/// Slice `scene` and collect a per-layer summary.
+fn slice_summaries(scene: &Scene, printer: &Printer, resin: &Resin) -> Vec<Summary> {
+    let opts = SliceOptions::default();
     let pixel_area = printer.pixel_area_mm2();
     let ctx = JobCtx::new();
     let mut summaries = Vec::new();
@@ -47,7 +34,7 @@ fn cube_area_matches_analytic() {
     let printer = profile::builtin_printers()[0].clone();
     let resin = profile::builtin_resins()[0].clone(); // Draft 100µm
 
-    let summaries = slice_summaries(&scene, &printer, &resin, Device::Cpu);
+    let summaries = slice_summaries(&scene, &printer, &resin);
     assert!(!summaries.is_empty(), "cube should produce layers");
 
     let expected = 20.0f32 * 20.0; // 400 mm²
@@ -73,7 +60,7 @@ fn sphere_area_matches_analytic() {
     let printer = profile::builtin_printers()[0].clone();
     let resin = profile::builtin_resins()[0].clone();
 
-    let summaries = slice_summaries(&scene, &printer, &resin, Device::Cpu);
+    let summaries = slice_summaries(&scene, &printer, &resin);
     assert!(!summaries.is_empty(), "sphere should produce layers");
 
     let expected = std::f32::consts::PI * 10.0f32 * 10.0; // π r²
@@ -99,7 +86,7 @@ fn hollow_box_area_matches_analytic() {
     let printer = profile::builtin_printers()[0].clone();
     let resin = profile::builtin_resins()[0].clone();
 
-    let summaries = slice_summaries(&scene, &printer, &resin, Device::Cpu);
+    let summaries = slice_summaries(&scene, &printer, &resin);
     assert!(!summaries.is_empty(), "hollow box should produce layers");
 
     let expected = 20.0f32 * 20.0 - 16.0f32 * 16.0; // 144 mm² ring
@@ -111,59 +98,6 @@ fn hollow_box_area_matches_analytic() {
         rel < 0.05,
         "hollow min layer area {min_area:.1} mm² not within 5% of ring {expected} (rel {rel:.3})"
     );
-}
-
-/// CPU and GPU must agree within a documented tolerance. Skips cleanly (passes)
-/// when no wgpu adapter is available.
-///
-/// Tolerance (documented): per-layer mean grey within 1.0 and covered area
-/// within 1% (or 0.5 mm², whichever is larger). The two backends implement the
-/// same non-zero-winding coverage model, so they agree to floating-point
-/// rounding; the spec target is mean absolute grey difference ≤ 1.0.
-#[test]
-fn cpu_and_gpu_agree() {
-    // Skip cleanly when there is no GPU adapter.
-    if sslicer_core::slice::gpu::probe_adapter().is_err() {
-        eprintln!("SKIP cpu_and_gpu_agree: no wgpu adapter available");
-        return;
-    }
-
-    let mut scene = Scene::new();
-    scene.add(
-        "hollow",
-        sslicer_core::mesh::primitives::hollow_box(20.0, 16.0),
-    );
-    let printer = profile::builtin_printers()[0].clone();
-    let resin = profile::builtin_resins()[0].clone();
-
-    let cpu = slice_summaries(&scene, &printer, &resin, Device::Cpu);
-    let gpu = slice_summaries(&scene, &printer, &resin, Device::Gpu);
-    assert_eq!(cpu.len(), gpu.len(), "CPU and GPU layer counts differ");
-    assert!(!cpu.is_empty(), "should produce layers");
-
-    for (i, ((ca, cg), (ga, gg))) in cpu.iter().zip(gpu.iter()).enumerate() {
-        let area_tol = (0.01 * *ga).max(0.5);
-        assert!(
-            (ca - ga).abs() <= area_tol,
-            "layer {i}: CPU area {ca:.2} vs GPU area {ga:.2} mm² (tol {area_tol:.2})"
-        );
-        assert!(
-            (cg - gg).abs() <= 1.0,
-            "layer {i}: CPU mean grey {cg:.2} vs GPU mean grey {gg:.2} (tol 1.0)"
-        );
-    }
-}
-
-/// `Device::Auto` must always succeed, with or without a graphics card.
-#[test]
-fn auto_device_always_slices() {
-    let mut scene = Scene::new();
-    scene.add("cube", sslicer_core::mesh::primitives::cube(10.0));
-    let printer = profile::builtin_printers()[0].clone();
-    let resin = profile::builtin_resins()[0].clone();
-
-    let summaries = slice_summaries(&scene, &printer, &resin, Device::Auto);
-    assert!(!summaries.is_empty(), "Auto device should produce layers");
 }
 
 /// Import round-trip sanity: a procedurally built scene slices to the expected
@@ -192,10 +126,9 @@ fn layer_count_matches_z_extent() {
     assert!(stats.triangles > 0, "scene should have triangles");
 }
 
-/// A row of posts makes more crossings per scanline than the shader holds, and
-/// a 16K screen needs buffers above wgpu's default size limit.
+/// Many separate outlines per row on a 16K screen.
 #[test]
-fn gpu_handles_crowded_rows_and_16k() {
+fn crowded_rows_on_a_16k_screen() {
     let mut scene = Scene::new();
     for i in 0..300 {
         let mut post = sslicer_core::cube(0.2);
@@ -209,55 +142,7 @@ fn gpu_handles_crowded_rows_and_16k() {
         .into_iter()
         .find(|p| p.id == "elegoo-saturn-4-ultra-16k")
         .unwrap();
-    let cpu = slice_summaries(&scene, &printer, &resin, Device::Cpu);
+    let layers = slice_summaries(&scene, &printer, &resin);
     // 300 posts of 0.2 x 0.2 mm.
-    assert!((cpu[0].0 - 12.0).abs() < 0.1, "area {}", cpu[0].0);
-    if sslicer_core::slice::gpu::probe_adapter().is_err() {
-        return;
-    }
-    let gpu = slice_summaries(&scene, &printer, &resin, Device::Gpu);
-    assert!((gpu[0].0 - cpu[0].0).abs() < 0.05);
-}
-
-/// Pixel comparison on a screen whose width does not divide evenly between the
-/// 256 shader threads, with many separate outlines per layer.
-#[test]
-fn gpu_matches_cpu_pixels_on_supported_model() {
-    use sslicer_core::support::{SupportParams, SupportSet, lift};
-    if sslicer_core::slice::gpu::probe_adapter().is_err() {
-        return;
-    }
-    let part = lift(&sslicer_core::uv_sphere(8.0, 48, 24), 5.0);
-    let supports = SupportSet::generate(&part, SupportParams::default())
-        .unwrap()
-        .build(&part);
-    let mut scene = Scene::new();
-    scene.add("part", part);
-    scene.add("supports", supports.mesh);
-    let mut resin = profile::builtin_resins()[0].clone();
-    resin.layer_height = 0.5;
-    let mut printer = profile::builtin_printers()[0].clone();
-    printer.px = [1001, 777];
-    printer.volume_mm = [50.05, 38.85, 100.0];
-    let run = |device| {
-        let mut out = Vec::new();
-        let opts = SliceOptions {
-            device,
-            antialias: 4,
-        };
-        slice(&scene, &printer, &resin, &opts, &JobCtx::new(), &mut |l| {
-            out.push(l.expand(1001));
-            Ok::<(), Error>(())
-        })
-        .unwrap();
-        out
-    };
-    for (i, (a, b)) in run(Device::Cpu).iter().zip(run(Device::Gpu)).enumerate() {
-        let wrong = a
-            .iter()
-            .zip(&b)
-            .filter(|(a, b)| a.abs_diff(**b) > 2)
-            .count();
-        assert_eq!(wrong, 0, "layer {i}");
-    }
+    assert!((layers[0].0 - 12.0).abs() < 0.1, "area {}", layers[0].0);
 }
