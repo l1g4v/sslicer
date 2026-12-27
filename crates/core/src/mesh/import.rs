@@ -4,12 +4,14 @@
 //! malformed files. File size and triangle-count limits come from
 //! [`crate::error`].
 
+use std::collections::HashMap;
 use std::fs::File;
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 use glam::Vec3;
 
-use crate::error::{Error, MAX_FILE_SIZE, MAX_TRIANGLES, MeshError, Result};
+use crate::error::{Error, MAX_3MF_UNCOMPRESSED, MAX_FILE_SIZE, MAX_TRIANGLES, MeshError, Result};
 use crate::mesh::Mesh;
 use crate::scene::{Scene, Transform};
 
@@ -61,7 +63,7 @@ pub fn import_obj(path: impl AsRef<Path>) -> Result<Scene> {
     check_file(path)?;
     // Materials are not used, and a file must not make us open the paths it names.
     let no_materials = |_: &Path| Ok(Default::default());
-    let mut reader = std::io::BufReader::new(open(path)?);
+    let mut reader = BufReader::new(open(path)?);
     let loaded = tobj::load_obj_buf(&mut reader, &tobj::GPU_LOAD_OPTIONS, no_materials);
     let (models, _materials) = loaded.map_err(|e| {
         Error::io(
@@ -92,153 +94,342 @@ pub fn import_obj(path: impl AsRef<Path>) -> Result<Scene> {
 /// Imports a 3MF file into a [`Scene`], one object per build item.
 ///
 /// Unit scale, build-item transforms and nested component transforms are all
-/// applied, so the resulting meshes are in world-space millimetres.
+/// applied, so the resulting meshes are in world-space millimetres. Objects may
+/// live in other model parts of the archive (production extension `p:path`), as
+/// Bambu Studio and OrcaSlicer write them.
 pub fn import_3mf(path: impl AsRef<Path>) -> Result<Scene> {
     let path = path.as_ref();
     check_file(path)?;
-    let file = open(path)?;
-    let models = threemf::read(file).map_err(|e| {
-        Error::io(
-            path.display().to_string(),
-            std::io::Error::other(e.to_string()),
-        )
-    })?;
+    let package = Package::read(path)?;
+    let root = &package.parts[&package.root];
+    let unit = Transform::scale(root.unit.millimetres());
     let mut scene = Scene::new();
-    let path_str = path.display().to_string();
-    for model in models.into_iter() {
-        let scale = unit_scale(&model.unit);
-        // Index resources by object id for fast component lookup.
-        let mut by_id: std::collections::HashMap<usize, &threemf::model::Object> =
-            std::collections::HashMap::new();
-        for obj in &model.resources.object {
-            by_id.insert(obj.id, obj);
-        }
-        if model.build.item.is_empty() {
-            // No build items: fall back to all resource objects that have meshes.
-            for obj in &model.resources.object {
-                if obj.mesh.is_some() {
-                    let mut mesh = Mesh::default();
-                    resolve_object(
-                        obj,
-                        Transform::identity(),
-                        scale,
-                        &by_id,
-                        &path_str,
-                        &mut mesh,
-                    )?;
-                    mesh.validate_context(path)?;
-                    let name = obj
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| format!("object_{}", obj.id));
-                    scene.add(name, mesh);
-                }
-            }
-        } else {
-            for (bi, item) in model.build.item.iter().enumerate() {
-                let obj = by_id
-                    .get(&item.objectid)
-                    .ok_or_else(|| Error::Missing3DfObject {
-                        path: path_str.clone(),
-                        id: item.objectid,
-                    })?;
-                let t = item
-                    .transform
-                    .map(transform_from_3mf)
-                    .unwrap_or_else(Transform::identity);
-                let mut mesh = Mesh::default();
-                resolve_object(obj, t, scale, &by_id, &path_str, &mut mesh)?;
-                mesh.validate_context(path)?;
-                let name = item
-                    .partnumber
-                    .clone()
-                    .or_else(|| obj.name.clone())
-                    .unwrap_or_else(|| format!("item_{}", bi + 1));
-                scene.add(name, mesh);
-            }
+    let mut add = |id, part: &Option<String>, t, name: Option<&String>, fallback| -> Result<()> {
+        let mut mesh = Mesh::default();
+        let part = part.as_deref().map_or(package.root.clone(), part_key);
+        let obj = package.resolve(&part, id, unit.then(t), &mut Vec::new(), &mut mesh)?;
+        mesh.validate_context(path)?;
+        let name = name.or(obj.name.as_ref()).cloned().unwrap_or(fallback);
+        scene.add(name, mesh);
+        Ok(())
+    };
+    // Only the root part's build counts; other parts just supply objects.
+    for (i, item) in root.build.item.iter().enumerate() {
+        let t = transform_from_3mf(item.transform);
+        let fallback = format!("item_{}", i + 1);
+        add(
+            item.objectid,
+            &item.path,
+            t,
+            item.partnumber.as_ref(),
+            fallback,
+        )?;
+    }
+    if root.build.item.is_empty() {
+        // No build items: fall back to all resource objects that have meshes.
+        for obj in root.resources.object.iter().filter(|o| o.mesh.is_some()) {
+            let fallback = format!("object_{}", obj.id);
+            add(obj.id, &None, Transform::identity(), None, fallback)?;
         }
     }
     if scene.is_empty() {
         return Err(Error::Mesh {
-            path: path_str,
+            path: path.display().to_string(),
             source: MeshError::NoVertices,
         });
     }
     Ok(scene)
 }
 
-/// Recursively resolves a 3MF object (mesh and/or components) into `out`,
-/// applying `transform` and the unit `scale`.
-fn resolve_object(
-    obj: &threemf::model::Object,
-    transform: Transform,
-    scale: f32,
-    by_id: &std::collections::HashMap<usize, &threemf::model::Object>,
-    path: &str,
-    out: &mut Mesh,
-) -> Result<()> {
-    if let Some(mesh) = &obj.mesh {
-        let base = out.vertices.len() as u32;
-        for v in &mesh.vertices.vertex {
-            let p = Vec3::new(v.x as f32, v.y as f32, v.z as f32);
-            out.vertices.push(transform.apply_point(p) * scale);
+/// The subset of the 3MF XML the importer uses. Attribute and element names are
+/// matched without their namespace prefix, so `path` is `p:path`.
+mod xml {
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    pub struct Relationships {
+        #[serde(rename = "Relationship", default)]
+        pub relationship: Vec<Relationship>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct Relationship {
+        #[serde(rename = "@Target")]
+        pub target: String,
+        #[serde(rename = "@Type")]
+        pub kind: String,
+    }
+
+    #[derive(Deserialize)]
+    pub struct Model {
+        #[serde(rename = "@unit", default)]
+        pub unit: Unit,
+        pub resources: Resources,
+        pub build: Build,
+    }
+
+    #[derive(Deserialize, Default, Clone, Copy)]
+    #[serde(rename_all = "lowercase")]
+    pub enum Unit {
+        Micron,
+        #[default]
+        Millimeter,
+        Centimeter,
+        Inch,
+        Foot,
+        Meter,
+    }
+
+    impl Unit {
+        pub fn millimetres(self) -> f32 {
+            match self {
+                Unit::Micron => 0.001,
+                Unit::Millimeter => 1.0,
+                Unit::Centimeter => 10.0,
+                Unit::Inch => 25.4,
+                Unit::Foot => 304.8,
+                Unit::Meter => 1000.0,
+            }
         }
-        let n_local = mesh.vertices.vertex.len();
+    }
+
+    #[derive(Deserialize)]
+    pub struct Resources {
+        #[serde(default)]
+        pub object: Vec<Object>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct Object {
+        #[serde(rename = "@id")]
+        pub id: usize,
+        #[serde(rename = "@name")]
+        pub name: Option<String>,
+        pub mesh: Option<Mesh>,
+        pub components: Option<Components>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct Components {
+        #[serde(default)]
+        pub component: Vec<Reference>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct Build {
+        #[serde(default)]
+        pub item: Vec<Reference>,
+    }
+
+    /// A build item or a component.
+    #[derive(Deserialize)]
+    pub struct Reference {
+        #[serde(rename = "@objectid")]
+        pub objectid: usize,
+        #[serde(rename = "@path")]
+        pub path: Option<String>,
+        #[serde(rename = "@transform")]
+        pub transform: Option<[f32; 12]>,
+        #[serde(rename = "@partnumber")]
+        pub partnumber: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct Mesh {
+        pub vertices: Vertices,
+        pub triangles: Triangles,
+    }
+
+    #[derive(Deserialize)]
+    pub struct Vertices {
+        #[serde(default)]
+        pub vertex: Vec<Vertex>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct Vertex {
+        #[serde(rename = "@x")]
+        pub x: f32,
+        #[serde(rename = "@y")]
+        pub y: f32,
+        #[serde(rename = "@z")]
+        pub z: f32,
+    }
+
+    #[derive(Deserialize)]
+    pub struct Triangles {
+        #[serde(default)]
+        pub triangle: Vec<Triangle>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct Triangle {
+        #[serde(rename = "@v1")]
+        pub v1: usize,
+        #[serde(rename = "@v2")]
+        pub v2: usize,
+        #[serde(rename = "@v3")]
+        pub v3: usize,
+    }
+}
+
+/// The model parts of a 3MF archive that the root part needs, by [`part_key`].
+struct Package {
+    /// The 3MF file, for error messages.
+    path: String,
+    root: String,
+    parts: HashMap<String, xml::Model>,
+}
+
+impl Package {
+    fn read(path: &Path) -> Result<Self> {
+        let path_str = path.display().to_string();
+        let fail = |e: String| Error::io(path_str.clone(), std::io::Error::other(e));
+        let mut zip =
+            zip::ZipArchive::new(BufReader::new(open(path)?)).map_err(|e| fail(e.to_string()))?;
+        let mut budget = MAX_3MF_UNCOMPRESSED;
+
+        const MODEL_REL: &str = "http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel";
+        let rels: xml::Relationships =
+            read_part(&mut zip, "_rels/.rels", &mut budget).map_err(fail)?;
+        let root = rels
+            .relationship
+            .iter()
+            .find(|r| r.kind == MODEL_REL)
+            .map(|r| part_key(&r.target))
+            .ok_or_else(|| fail("the archive names no 3D model part".into()))?;
+
+        let mut parts = HashMap::new();
+        let mut wanted = vec![root.clone()];
+        while let Some(part) = wanted.pop() {
+            if parts.contains_key(&part) {
+                continue;
+            }
+            let model: xml::Model = read_part(&mut zip, &part, &mut budget).map_err(fail)?;
+            let components = model.resources.object.iter().flat_map(|o| &o.components);
+            let references = components
+                .flat_map(|c| &c.component)
+                .chain(&model.build.item);
+            wanted.extend(references.filter_map(|r| r.path.as_deref().map(part_key)));
+            parts.insert(part, model);
+        }
+        Ok(Package {
+            path: path_str,
+            root,
+            parts,
+        })
+    }
+
+    /// Appends object `id` of `part` (mesh and/or components) to `out` and
+    /// returns it. `parents` holds the objects being resolved, to stop cycles.
+    fn resolve<'a>(
+        &'a self,
+        part: &str,
+        id: usize,
+        transform: Transform,
+        parents: &mut Vec<(String, usize)>,
+        out: &mut Mesh,
+    ) -> Result<&'a xml::Object> {
+        // Object ids are only unique within one part.
+        let model = &self.parts[part];
+        let obj = model
+            .resources
+            .object
+            .iter()
+            .find(|o| o.id == id)
+            .ok_or_else(|| Error::Missing3DfObject {
+                path: self.path.clone(),
+                part: part.to_string(),
+                id,
+            })?;
+        if parents.iter().any(|(p, i)| p == part && *i == id) {
+            return Err(Error::io(
+                self.path.clone(),
+                std::io::Error::other(format!("object id {id} in part '{part}' contains itself")),
+            ));
+        }
+        if let Some(mesh) = &obj.mesh {
+            self.append(mesh, transform, out)?;
+        }
+        parents.push((part.to_string(), id));
+        for c in obj.components.iter().flat_map(|c| &c.component) {
+            let child = c.path.as_deref().map_or(part.to_string(), part_key);
+            // A part may use another unit than the one referring to it.
+            let unit = self.parts[&child].unit.millimetres() / model.unit.millimetres();
+            let t = transform
+                .then(transform_from_3mf(c.transform))
+                .then(Transform::scale(unit));
+            self.resolve(&child, c.objectid, t, parents, out)?;
+        }
+        parents.pop();
+        Ok(obj)
+    }
+
+    fn append(&self, mesh: &xml::Mesh, transform: Transform, out: &mut Mesh) -> Result<()> {
+        let fail = |source| Error::Mesh {
+            path: self.path.clone(),
+            source,
+        };
+        let base = out.vertices.len() as u32;
+        let count = mesh.vertices.vertex.len();
+        // Checked here as well as in `validate`: nested components can multiply
+        // a small file into a huge mesh.
+        let total = out.triangles.len() + mesh.triangles.triangle.len();
+        if total > MAX_TRIANGLES || out.vertices.len() + count > 3 * MAX_TRIANGLES {
+            return Err(fail(MeshError::TooManyTriangles {
+                count: total,
+                limit: MAX_TRIANGLES,
+            }));
+        }
+        let vertices = mesh.vertices.vertex.iter();
+        out.vertices
+            .extend(vertices.map(|v| transform.apply_point(Vec3::new(v.x, v.y, v.z))));
         for t in &mesh.triangles.triangle {
-            if t.v1 >= n_local || t.v2 >= n_local || t.v3 >= n_local {
-                return Err(Error::Mesh {
-                    path: path.to_string(),
-                    source: MeshError::IndexOutOfBounds {
-                        triangle: out.triangles.len(),
-                        index: t.v1.max(t.v2).max(t.v3),
-                        count: n_local,
-                    },
-                });
+            let index = t.v1.max(t.v2).max(t.v3);
+            if index >= count {
+                return Err(fail(MeshError::IndexOutOfBounds {
+                    triangle: out.triangles.len(),
+                    index,
+                    count,
+                }));
             }
             out.triangles
-                .push([base + t.v1 as u32, base + t.v2 as u32, base + t.v3 as u32]);
+                .push([t.v1, t.v2, t.v3].map(|v| base + v as u32));
         }
-    }
-    if let Some(components) = &obj.components {
-        for c in &components.component {
-            let child = by_id
-                .get(&c.objectid)
-                .ok_or_else(|| Error::Missing3DfObject {
-                    path: path.to_string(),
-                    id: c.objectid,
-                })?;
-            let ct = c
-                .transform
-                .map(transform_from_3mf)
-                .unwrap_or_else(Transform::identity);
-            resolve_object(child, transform.then(ct), scale, by_id, path, out)?;
-        }
-    }
-    Ok(())
-}
-
-/// Converts a 3MF unit to a millimetre scale factor.
-fn unit_scale(unit: &threemf::model::Unit) -> f32 {
-    match unit {
-        threemf::model::Unit::Micron => 0.001,
-        threemf::model::Unit::Millimeter => 1.0,
-        threemf::model::Unit::Centimeter => 10.0,
-        threemf::model::Unit::Inch => 25.4,
-        threemf::model::Unit::Foot => 304.8,
-        threemf::model::Unit::Meter => 1000.0,
+        Ok(())
     }
 }
 
-/// Converts a 3MF `[f64; 12]` row-major 3×4 transform into a [`Transform`].
-fn transform_from_3mf(t: [f64; 12]) -> Transform {
-    use glam::{Mat4, Vec4};
-    let m = Mat4::from_cols(
-        Vec4::new(t[0] as f32, t[4] as f32, t[8] as f32, 0.0),
-        Vec4::new(t[1] as f32, t[5] as f32, t[9] as f32, 0.0),
-        Vec4::new(t[2] as f32, t[6] as f32, t[10] as f32, 0.0),
-        Vec4::new(t[3] as f32, t[7] as f32, t[11] as f32, 1.0),
-    );
-    Transform(glam::Affine3A::from_mat4(m))
+/// Part names are absolute; ZIP entries have no leading slash.
+fn part_key(name: &str) -> String {
+    name.trim_start_matches('/').to_string()
+}
+
+/// Parses one XML part of a 3MF archive, taking its size off `budget`.
+fn read_part<T: serde::de::DeserializeOwned>(
+    zip: &mut zip::ZipArchive<BufReader<File>>,
+    part: &str,
+    budget: &mut u64,
+) -> std::result::Result<T, String> {
+    // OPC part names are case-insensitive.
+    let index = (0..zip.len())
+        .find(|&i| matches!(zip.name_for_index(i), Some(Ok(n)) if part_key(&n).eq_ignore_ascii_case(part)))
+        .ok_or_else(|| format!("part '{part}' is missing from the archive"))?;
+    let file = zip.by_index(index).map_err(|e| format!("{part}: {e}"))?;
+    let size = file.size();
+    *budget = budget
+        .checked_sub(size)
+        .ok_or_else(|| format!("the archive unpacks to more than {MAX_3MF_UNCOMPRESSED} bytes"))?;
+    // `take`: the size in the ZIP header may be a lie.
+    quick_xml::de::from_reader(BufReader::new(file.take(size))).map_err(|e| format!("{part}: {e}"))
+}
+
+/// Converts a 3MF transform into a [`Transform`]. 3MF lists a 4x3 matrix for row
+/// vectors, so each group of three is one of our columns, translation last.
+fn transform_from_3mf(t: Option<[f32; 12]>) -> Transform {
+    t.map_or(Transform::identity(), |t| {
+        Transform(glam::Affine3A::from_cols_array(&t))
+    })
 }
 
 /// Converts an [`stl_io::IndexedMesh`] into our [`Mesh`].
@@ -329,7 +520,3 @@ impl MeshValidateContext for Mesh {
         })
     }
 }
-
-// Keep the triangle limit referenced so the constant is part of the public
-// surface even when a future change stops using it directly here.
-const _ASSERT_MAX_TRIANGLES: usize = MAX_TRIANGLES;

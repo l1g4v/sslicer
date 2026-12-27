@@ -381,7 +381,7 @@ Versions, licenses and minimum Rust versions are from crates.io on 2026-12-26 [3
 |---|---|---|---|
 | STL | `stl_io` 0.11 | MIT | |
 | OBJ | `tobj` 4.0 | MIT | |
-| 3MF | `threemf` 0.8 | 0BSD | Exposes items and components; we apply the transforms. Chosen over `lib3mf` 0.1 (younger, pulls a second `parry3d`) |
+| 3MF | `quick-xml` 0.42 + `zip` | MIT | We parse the few elements we need. `threemf` 0.8 drops `p:path`, so files from Bambu Studio and OrcaSlicer cannot be resolved with it |
 | Math | `glam` 0.33 | MIT/Apache-2.0 | Use 0.33, the version `parry3d` uses; 0.34 adds a duplicate |
 | BVH, ray and distance queries | `parry3d` 0.31 | Apache-2.0 | |
 | 2D polygons | `i_overlay` 9 | MIT/Apache-2.0 | Offsets, unions, raft outlines |
