@@ -8,7 +8,7 @@ use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use zip::write::{SimpleFileOptions, ZipWriter};
 
-use super::{Item, Project, Settings, bad};
+use super::{Bed, Item, Project, Settings, bad};
 use crate::error::{Error, MAX_FILE_SIZE, Result};
 use crate::export::{check_target, write_atomic};
 use crate::mesh::Mesh;
@@ -18,9 +18,10 @@ use crate::support::SupportSet;
 
 /// File extension without the dot.
 pub const EXTENSION: &str = "sslicer";
-const VERSION: u32 = 1;
-/// Projects with editable holes: older builds would silently drop them. 2 is
-/// left to the multi-plate format.
+/// Version 2 added named beds and the active bed. Version 1 files (one bed,
+/// implicit) still open: the beds are derived from the parts' plate indices.
+const VERSION: u32 = 2;
+/// Projects with editable holes: older builds would silently drop them.
 const HOLES_VERSION: u32 = 3;
 
 /// Choices saved next to the parts.
@@ -39,7 +40,11 @@ pub struct Setup {
 struct Head {
     version: u32,
     #[serde(default)]
+    active_bed: usize,
+    #[serde(default)]
     setup: Setup,
+    #[serde(default)]
+    beds: Vec<Bed>,
     #[serde(default)]
     parts: Vec<Part>,
 }
@@ -108,7 +113,9 @@ impl Project {
             } else {
                 VERSION
             },
+            active_bed: self.active_bed,
             setup: setup.clone(),
+            beds: self.beds.clone(),
             parts: (self.items.iter())
                 .map(|i| Part {
                     id: i.id,
@@ -158,7 +165,7 @@ impl Project {
             .ok_or_else(|| broken("not an sslicer project"))?;
         let head: Head =
             toml::from_str(&head).map_err(|e| broken(&format!("damaged project: {e}")))?;
-        if ![VERSION, HOLES_VERSION].contains(&head.version) {
+        if !(1..=HOLES_VERSION).contains(&head.version) {
             return Err(broken("made by a newer version of sslicer"));
         }
         if let Some(resin) = &head.setup.resin {
@@ -167,14 +174,31 @@ impl Project {
         if let Some(s) = &head.setup.settings {
             s.validate().map_err(|e| broken(&e))?;
         }
+        // Version 1 files carry no beds: derive one bed per plate index in use,
+        // so a single-bed project opens as one bed and a spread-out one keeps
+        // its parts where they were.
+        let beds = if head.beds.is_empty() {
+            // Caps the beds a damaged file can ask for.
+            let max = head.parts.iter().map(|p| p.plate).max().unwrap_or(0);
+            if max > head.parts.len() {
+                return Err(broken("damaged project: bad part id or plate"));
+            }
+            (0..=max).map(|i| Bed::numbered(i + 1)).collect()
+        } else {
+            head.beds
+        };
         let mut project = Project::default();
-        let count = head.parts.len();
+        project.beds = beds;
+        project.active_bed = head.active_bed.min(project.beds.len() - 1);
         for (n, part) in head.parts.into_iter().enumerate() {
             let mesh = read(&mut zip, &mesh_name(n), &mut left)
                 .and_then(|b| decode(&b))
                 .ok_or_else(|| broken(&format!("the mesh of \"{}\" is damaged", part.name)))?;
             let min_z = mesh.bounds().map_or(0.0, |b| b.min.z);
-            if part.plate > count || part.id >= u32::MAX / 2 || project.get(part.id).is_ok() {
+            if part.plate >= project.beds.len()
+                || part.id >= u32::MAX / 2
+                || project.get(part.id).is_ok()
+            {
                 return Err(broken("damaged project: bad part id or plate"));
             }
             let mut item = Item {

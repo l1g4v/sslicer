@@ -87,6 +87,22 @@ struct ImportArgs {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct BedArgs {
+    /// What to do: "add", "rename", "remove", "active" or "move".
+    action: String,
+    /// Bed index (0-based) for rename, remove, active and move.
+    #[serde(default)]
+    bed: Option<usize>,
+    /// Name for "add" (default "Bed N"), or the new name for "rename".
+    #[serde(default)]
+    name: Option<String>,
+    /// Part id to move, for "move".
+    #[serde(default)]
+    part: Option<u32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct InspectArgs {
     /// Also list this part's support anchors.
     anchors_of: Option<u32>,
@@ -412,6 +428,12 @@ fn describe(item: &Item, printer: Option<&Printer>) -> Value {
 fn scene_json(project: &Project, printer: Option<&Printer>) -> Value {
     json!({
         "plates": project.plates(),
+        "beds": project.beds.iter().enumerate().map(|(i, b)| json!({
+            "bed": i,
+            "name": b.name,
+            "active": i == project.active_bed,
+        })).collect::<Vec<_>>(),
+        "active_bed": project.active_bed,
         "parts": project.items.iter().map(|i| describe(i, printer)).collect::<Vec<_>>(),
     })
 }
@@ -501,11 +523,61 @@ impl Server {
             Err(e) => return reply(Err(e)),
         };
         self.edit(&rc, move |p| {
-            if a.plate > p.items.len() {
-                return Err(format!("plate {} is out of range", a.plate));
+            // `plate` is the bed index; importing past the current beds creates
+            // them, so only wildly out-of-range values are rejected.
+            if a.plate > p.beds.len() + 31 {
+                return Err(format!(
+                    "plate {} is out of range; the project has {} beds",
+                    a.plate,
+                    p.beds.len()
+                ));
             }
             let ids = p.import(&path, a.plate).map_err(text)?;
             Ok(json!({ "imported": ids }))
+        })
+        .await
+    }
+
+    /// Add, rename, remove or activate a bed, or move a part to another bed.
+    /// A project always keeps at least one bed.
+    #[tool]
+    async fn manage_beds(
+        &self,
+        Parameters(a): Parameters<BedArgs>,
+        rc: RequestContext<RoleServer>,
+    ) -> ToolResult {
+        self.edit(&rc, move |p| {
+            match a.action.as_str() {
+                "add" => {
+                    let i = p.add_bed(a.name);
+                    Ok(json!({ "bed": i, "name": p.beds[i].name.clone() }))
+                }
+                "rename" => {
+                    let bed = a.bed.ok_or("rename needs a bed index")?;
+                    let name = a.name.ok_or("rename needs a name")?;
+                    p.rename_bed(bed, &name).map_err(text)?;
+                    Ok(json!({ "bed": bed, "name": name }))
+                }
+                "remove" => {
+                    let bed = a.bed.ok_or("remove needs a bed index")?;
+                    p.remove_bed(bed).map_err(text)?;
+                    Ok(json!({ "beds": p.plates() }))
+                }
+                "active" => {
+                    let bed = a.bed.ok_or("active needs a bed index")?;
+                    p.set_active_bed(bed).map_err(text)?;
+                    Ok(json!({ "active_bed": bed }))
+                }
+                "move" => {
+                    let part = a.part.ok_or("move needs a part id")?;
+                    let bed = a.bed.ok_or("move needs a bed index")?;
+                    p.move_to_bed(part, bed).map_err(text)?;
+                    Ok(json!({ "part": part, "bed": bed }))
+                }
+                other => Err(format!(
+                    "unknown action '{other}'; use add, rename, remove, active or move"
+                )),
+            }
         })
         .await
     }

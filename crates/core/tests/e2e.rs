@@ -1,5 +1,6 @@
 //! The whole workflow through [`Project`]: import, support, slice, export, decode.
 
+use std::io::Write;
 use std::path::PathBuf;
 
 use common::serde::SliceDeserializer;
@@ -257,4 +258,129 @@ fn saved_project_opens_the_same() {
         let _ = Project::open(&bad);
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The internal mesh encoding (project/file.rs): vertex count, then vertices
+/// and triangles, all little endian. Used to hand-build a version-1 file.
+fn encode_v1_mesh(mesh: &Mesh) -> Vec<u8> {
+    let mut out = (mesh.vertices.len() as u32).to_le_bytes().to_vec();
+    for v in &mesh.vertices {
+        for x in v.to_array() {
+            out.extend(x.to_le_bytes());
+        }
+    }
+    for t in &mesh.triangles {
+        for i in t {
+            out.extend(i.to_le_bytes());
+        }
+    }
+    out
+}
+
+#[test]
+fn project_with_several_beds_round_trips() {
+    let dir = dir("beds");
+    let file = dir.join("beds.sslicer");
+    let mut project = Project::default();
+    assert_eq!(project.plates(), 1, "a new project starts with one bed");
+    // Three beds, each holding its own parts.
+    let top = project.add_bed(Some("Top".into()));
+    let bottom = project.add_bed(Some("Bottom".into()));
+    assert_eq!((top, bottom, project.plates()), (1, 2, 3));
+    let a = project.add("table A", table(), 0);
+    let b = project.add("cube", cube(5.0), top);
+    let c = project.add("bar", cube(4.0), bottom);
+    project.move_by(b, 20.0, -8.0).unwrap();
+    project.set_active_bed(bottom).unwrap();
+    let setup = Setup {
+        printer: Some(printer().id),
+        resin: Some(resin()),
+        settings: None,
+    };
+    project.save(&setup, &file, false).unwrap();
+
+    let (opened, back) = Project::open(&file).unwrap();
+    assert_eq!(back, setup);
+    // Beds, their names and the active one survive the round trip.
+    let names: Vec<_> = opened.beds.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["Bed 1", "Top", "Bottom"]);
+    assert_eq!(opened.active_bed, bottom);
+    assert_eq!(opened.plates(), 3);
+    // Every part is on the bed it was added to, mesh and transform intact.
+    assert_eq!(opened.get(a).unwrap().plate, 0);
+    assert_eq!(opened.get(b).unwrap().plate, top);
+    assert_eq!(opened.get(c).unwrap().plate, bottom);
+    let (b_old, b_open) = (project.get(b).unwrap(), opened.get(b).unwrap());
+    assert_eq!(b_old.name, "cube");
+    assert_eq!(b_open.mesh.triangles, b_old.mesh.triangles);
+    let near = |(p, q): (&glam::Vec3, &glam::Vec3)| p.distance(*q) < 1e-4;
+    assert!(b_open
+        .mesh
+        .vertices
+        .iter()
+        .zip(&b_old.mesh.vertices)
+        .all(near));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn old_single_bed_project_migrates_to_beds() {
+    let dir = dir("migrate");
+    let file = dir.join("old.sslicer");
+    // A version-1 file: no `beds`, no `active_bed`; parts carry only plate
+    // indices, exactly what sslicer wrote before beds existed.
+    let toml = "version = 1\n\n\
+        [[parts]]\nid = 1\nname = \"table\"\nplate = 0\n\n\
+        [[parts]]\nid = 2\nname = \"cube\"\nplate = 1\n";
+    let meshes = [table(), cube(5.0)];
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let stored = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("project.toml", stored).unwrap();
+    zip.write_all(toml.as_bytes()).unwrap();
+    for (n, mesh) in meshes.iter().enumerate() {
+        zip.start_file(format!("mesh/{n}.bin"), stored).unwrap();
+        zip.write_all(&encode_v1_mesh(mesh)).unwrap();
+    }
+    std::fs::write(&file, zip.finish().unwrap().into_inner()).unwrap();
+
+    let (project, _setup) = Project::open(&file).unwrap();
+    // One bed per plate index in use, so the spread-out parts keep their place.
+    let names: Vec<_> = project.beds.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["Bed 1", "Bed 2"]);
+    assert_eq!(project.active_bed, 0);
+    assert_eq!(project.get(1).unwrap().plate, 0);
+    assert_eq!(project.get(2).unwrap().plate, 1);
+    assert_eq!(project.get(1).unwrap().mesh.triangles, meshes[0].triangles);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn bed_rules_keep_one_bed_and_isolate_edits() {
+    let mut project = Project::default();
+    assert_eq!(project.plates(), 1, "a new project has one bed");
+    // The only bed cannot be removed.
+    assert!(project.remove_bed(0).is_err(), "must keep at least one bed");
+    // Add a bed, put a part on each, then move one across.
+    let second = project.add_bed(None);
+    assert_eq!(project.plates(), 2);
+    let a = project.add("a", cube(4.0), 0);
+    let b = project.add("b", cube(6.0), second);
+    // Parts sit on the beds they were added to; moving one leaves the other.
+    assert_eq!(project.get(a).unwrap().plate, 0);
+    assert_eq!(project.get(b).unwrap().plate, second);
+    project.move_to_bed(a, second).unwrap();
+    assert_eq!(project.get(a).unwrap().plate, second);
+    assert_eq!(project.get(b).unwrap().plate, second);
+    // Bad indices and empty names are rejected.
+    assert!(project.move_to_bed(a, 99).is_err());
+    assert!(project.rename_bed(0, "   ").is_err());
+    project.rename_bed(0, "Front").unwrap();
+    assert_eq!(project.beds[0].name, "Front");
+    // Removing a bed folds its parts onto the first bed and keeps one bed.
+    project.remove_bed(second).unwrap();
+    assert_eq!(project.plates(), 1);
+    assert_eq!(project.get(a).unwrap().plate, 0);
+    assert_eq!(project.get(b).unwrap().plate, 0);
+    assert!(project.remove_bed(0).is_err(), "still must keep one bed");
 }

@@ -224,22 +224,6 @@ impl App {
                             self.undo();
                         }
                     });
-                    let plates = self.project.plates();
-                    if plates > 1 && self.job.is_none() {
-                        ui.separator();
-                        let mut to = self.plate;
-                        if ui
-                            .add_enabled(to + 1 < plates, Button::new("Next plate"))
-                            .clicked()
-                        {
-                            to += 1;
-                        }
-                        ui.label(format!("Plate {} of {plates}", self.plate + 1));
-                        if ui.add_enabled(to > 0, Button::new("Previous")).clicked() {
-                            to -= 1;
-                        }
-                        self.show_plate(to);
-                    }
                 });
             });
             ui.add_space(2.0);
@@ -312,6 +296,8 @@ impl App {
                         ui.add_enabled_ui(self.job.is_none(), |ui| {
                             self.profiles(ui);
                             ui.separator();
+                            self.beds_panel(ui);
+                            ui.separator();
                             match self.step {
                                 Step::Import => self.import_step(ui, &ctx),
                                 Step::Prepare => self.prepare_step(ui, &ctx),
@@ -378,6 +364,121 @@ impl App {
         if let Some(r) = resin {
             self.resin = r;
             self.clear_slices();
+        }
+    }
+
+    /// Bed management: pick the bed to work on, add, rename or remove beds and
+    /// move the selected part between them. A project always keeps one bed.
+    fn beds_panel(&mut self, ui: &mut Ui) {
+        heading(ui, "Beds");
+        let beds: Vec<(usize, String)> = self
+            .project
+            .beds
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (i, b.name.clone()))
+            .collect();
+        // Pick the bed to work on.
+        ui.horizontal_wrapped(|ui| {
+            for (i, name) in &beds {
+                if ui
+                    .selectable_label(self.plate == *i, name.as_str())
+                    .on_hover_text(format!("Work on bed {}", i + 1))
+                    .clicked()
+                {
+                    self.show_plate(*i);
+                    self.renaming_bed = false;
+                    self.confirm_remove_bed = false;
+                }
+            }
+        });
+        let active = self.plate;
+        let active_name = self.project.beds[active].name.clone();
+        let parts = self.project.on_plate(active).count();
+        ui.horizontal(|ui| {
+            if ui.button("+ Bed").on_hover_text("Add an empty bed").clicked()
+                && let Some(idx) = self.edit(|p| Ok(p.add_bed(None)))
+            {
+                self.show_plate(idx);
+            }
+            if ui.button("Rename").clicked() {
+                self.bed_name = active_name.clone();
+                self.renaming_bed = true;
+                self.confirm_remove_bed = false;
+            }
+            ui.add_enabled_ui(self.project.beds.len() > 1, |ui| {
+                if ui
+                    .button("Remove")
+                    .on_hover_text("Remove the active bed")
+                    .clicked()
+                {
+                    if parts == 0 {
+                        self.edit(|p| p.remove_bed(active));
+                        self.confirm_remove_bed = false;
+                    } else {
+                        self.renaming_bed = false;
+                        self.confirm_remove_bed = true;
+                    }
+                }
+            });
+        });
+        if self.renaming_bed {
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut self.bed_name)
+                        .hint_text("Bed name")
+                        .desired_width(170.0),
+                );
+                let ok = !self.bed_name.trim().is_empty();
+                let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                if (ui.add_enabled(ok, Button::new("OK")).clicked() || enter) && ok {
+                    let name = self.bed_name.trim().to_string();
+                    if self.edit(|p| p.rename_bed(active, &name)).is_some() {
+                        self.renaming_bed = false;
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    self.renaming_bed = false;
+                }
+            });
+        }
+        if self.confirm_remove_bed {
+            ui.horizontal_wrapped(|ui| {
+                let first = self.project.beds[0].name.clone();
+                ui.label(format!(
+                    "Remove \"{active_name}\"? Its {parts} part{} move to \"{first}\".",
+                    if parts == 1 { "" } else { "s" }
+                ));
+                if ui.button("Remove bed").clicked()
+                    && self.edit(|p| p.remove_bed(active)).is_some()
+                {
+                    self.confirm_remove_bed = false;
+                }
+                if ui.button("Keep").clicked() {
+                    self.confirm_remove_bed = false;
+                }
+            });
+        }
+        if let Some(id) = self.selected {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Move the selected part to:");
+                for (i, name) in &beds {
+                    if *i != active
+                        && ui
+                            .button(name.as_str())
+                            .on_hover_text(format!("Move the part to {name}"))
+                            .clicked()
+                    {
+                        let part = self.project.get(id).ok().map(|it| it.name.clone());
+                        if self.edit(|p| p.move_to_bed(id, *i)).is_some() {
+                            self.notice = Some(Notice::Info(format!(
+                                "Moved {} to \"{name}\".",
+                                part.unwrap_or_else(|| "the part".to_string())
+                            )));
+                        }
+                    }
+                }
+            });
         }
     }
 
@@ -1658,6 +1759,13 @@ impl App {
             .clicked()
         {
             self.export(ctx, true);
+        }
+        if ui
+            .button("Export all beds")
+            .on_hover_text("Every bed with parts, as its own STL file beside this one")
+            .clicked()
+        {
+            self.export_all_beds(ctx);
         }
         self.slice_result(ui);
         ui.add_space(6.0);
