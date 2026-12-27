@@ -1,15 +1,16 @@
 //! Hollowing and drain holes (spec 2.1).
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use glam::{DVec3, Vec3};
-use manifold3d::Manifold;
+use manifold3d::{ExecutionContext, Manifold};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::{rod, shells, solid, to_mesh};
 use crate::error::{Error, Result};
 use crate::mesh::Mesh;
+use crate::slice::JobCtx;
 use crate::support::geom::{append, crossing};
 
 /// Internal lattice placed inside a hollow cavity.
@@ -149,21 +150,42 @@ pub struct Hollowed {
     pub shell: Mesh,
 }
 
-/// Hollows `mesh` and cuts drain holes.
-pub fn hollow(mesh: &Mesh, opts: &HollowOptions) -> Result<Hollowed> {
+/// Hollows `mesh` and cuts drain holes. Stops soon after `ctx` is cancelled, except
+/// while the kernel simplifies the cavity: up to a minute on large parts.
+pub fn hollow(mesh: &Mesh, opts: &HollowOptions, ctx: &JobCtx) -> Result<Hollowed> {
     opts.validate().map_err(Error::Prep)?;
     let model = solid(mesh)?;
-    let field = Field::new(mesh, opts)?;
+    // The fractions are typical shares of the time on large parts.
+    let step = |done: f32| {
+        ctx.report(done);
+        if ctx.is_cancelled() {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    step(0.02)?;
+    let field = Field::new(mesh, opts, ctx)?;
+    step(0.25)?;
     let h = f64::from(field.h);
     let (lo, hi) = field.bounds();
-    let cavity = Manifold::from_sdf(
-        |x, y, z| field.sample(Vec3::new(x as f32, y as f32, z as f32)),
+    let kernel = ExecutionContext::new();
+    let cavity = Manifold::from_sdf_with_context(
+        &kernel,
+        |x, y, z| {
+            if ctx.is_cancelled() {
+                kernel.cancel();
+            }
+            field.sample(Vec3::new(x as f32, y as f32, z as f32))
+        },
         (lo, hi),
         h,
         0.0,
         h * 0.01,
-    )
-    .simplify(h * 0.05);
+    );
+    step(0.45)?;
+    let cavity = cavity.simplify(h * 0.05);
+    step(0.9)?;
     let cavities: Vec<Manifold> = cavity
         .decompose()
         .into_iter()
@@ -401,7 +423,7 @@ struct Field {
 }
 
 impl Field {
-    fn new(mesh: &Mesh, opts: &HollowOptions) -> Result<Field> {
+    fn new(mesh: &Mesh, opts: &HollowOptions, ctx: &JobCtx) -> Result<Field> {
         let b = mesh
             .bounds()
             .ok_or_else(|| Error::Prep("empty mesh".into()))?;
@@ -472,11 +494,17 @@ impl Field {
             });
         }
         let single = AtomicBool::new(true);
+        let slabs_done = AtomicUsize::new(0);
         let mut values = vec![0.0f32; n[0] * n[1] * n[2]];
         values
             .par_chunks_mut(n[0] * n[1])
             .enumerate()
             .for_each(|(k, slab)| {
+                if ctx.is_cancelled() {
+                    return;
+                }
+                let done = slabs_done.fetch_add(1, Relaxed) as f32 / n[2] as f32;
+                ctx.report(0.02 + 0.23 * done);
                 let z = origin.z + k as f32 * h;
                 slab.fill(band * band);
                 for part in slabs[k].iter().map(|&i| &parts[i]) {
@@ -575,7 +603,7 @@ mod tests {
                     voxel: Some(0.6),
                     ..HollowOptions::default()
                 };
-                let field = Field::new(&mesh, &opts).unwrap();
+                let field = Field::new(&mesh, &opts, &JobCtx::new()).unwrap();
                 let band = opts.wall + 2.0 * field.h;
                 let (mut near, mut inside) = (0, 0);
                 for (at, value) in field.values.iter().enumerate() {

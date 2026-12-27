@@ -4,7 +4,7 @@ use glam::Vec3;
 use sslicer_core::prep::hollow::{DrainHole, HollowOptions};
 use sslicer_core::prep::volume;
 use sslicer_core::project::{Project, Setup};
-use sslicer_core::{Transform, cube};
+use sslicer_core::{JobCtx, Transform, cube};
 
 fn hole(x: f32, diameter: f32) -> DrainHole {
     // Into the top of a 20 mm cube resting on the plate.
@@ -71,7 +71,9 @@ fn add_edit_remove_save_reload() {
 fn automatic_drain_holes_are_editable() {
     let mut p = Project::default();
     let id = p.add("cube", cube(20.0), 0);
-    let (_, n) = p.hollow(id, &HollowOptions::default()).unwrap();
+    let (_, n) = p
+        .hollow(id, &HollowOptions::default(), &JobCtx::new())
+        .unwrap();
     assert_eq!(p.get(id).unwrap().holes.len(), n);
     let drilled = volume(&p.get(id).unwrap().mesh);
     p.set_holes(id, Vec::new()).unwrap();

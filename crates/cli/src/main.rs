@@ -310,6 +310,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     drain_holes,
                     ..HollowOptions::default()
                 },
+                &JobCtx::new(),
             )?;
             export_stl(&result.mesh, &out)?;
             println!(

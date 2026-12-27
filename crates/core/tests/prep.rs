@@ -1,5 +1,7 @@
 //! Model preparation and splitting.
 
+use std::sync::{Arc, OnceLock};
+
 use glam::{Quat, Vec3};
 use sslicer_core::prep::arrange::arrange;
 use sslicer_core::prep::history::History;
@@ -10,7 +12,7 @@ use sslicer_core::prep::split::{
     PegOptions, Plane, SplitOptions, apply_split, plan_split, plane_cut,
 };
 use sslicer_core::prep::{bodies, edge_defects, volume};
-use sslicer_core::{Error, Mesh, Scene, Transform, cube, uv_sphere};
+use sslicer_core::{Error, JobCtx, Mesh, Scene, Transform, cube, uv_sphere};
 
 /// Documented tolerance: relative volume error of a split without connectors.
 const VOLUME_TOL: f64 = 1e-4;
@@ -92,7 +94,12 @@ fn split_with_pegs() {
 
 #[test]
 fn split_hollow_model_keeps_cavities_attached() {
-    let shell = hollow(&boxed(150.0, 40.0, 40.0), &HollowOptions::default()).unwrap();
+    let shell = hollow(
+        &boxed(150.0, 40.0, 40.0),
+        &HollowOptions::default(),
+        &JobCtx::new(),
+    )
+    .unwrap();
     check_split(&shell.mesh, &SplitOptions::new([100.0, 60.0, 100.0]));
 }
 
@@ -127,7 +134,7 @@ fn bad_input_errors_and_is_unchanged() {
         Err(Error::NotManifold { .. })
     ));
     assert!(matches!(
-        hollow(&open, &HollowOptions::default()),
+        hollow(&open, &HollowOptions::default(), &JobCtx::new()),
         Err(Error::NotManifold { .. })
     ));
     assert_eq!(open, before);
@@ -141,7 +148,26 @@ fn bad_input_errors_and_is_unchanged() {
         plan_split(&cube(300.0), &few),
         Err(Error::Unsplittable(_))
     ));
-    assert!(hollow(&cube(3.0), &HollowOptions::default()).is_err());
+    assert!(hollow(&cube(3.0), &HollowOptions::default(), &JobCtx::new()).is_err());
+}
+
+#[test]
+fn hollowing_can_be_cancelled() {
+    let ball = uv_sphere(30.0, 64, 48);
+    let opts = HollowOptions::default();
+    // At the start, after the grid, after the cavity surface and near the end.
+    for stop_at in [0.0, 0.1, 0.3, 0.8] {
+        let this = Arc::new(OnceLock::<JobCtx>::new());
+        let job = this.clone();
+        let ctx = JobCtx::new().with_progress(move |done| {
+            if done >= stop_at {
+                job.get().unwrap().cancel();
+            }
+        });
+        this.set(ctx.clone()).unwrap();
+        let result = hollow(&ball, &opts, &ctx);
+        assert!(matches!(result, Err(Error::Cancelled)), "{stop_at}");
+    }
 }
 
 /// Where two bodies overlap the cavity must still come out empty.
@@ -159,7 +185,7 @@ fn hollow_overlapping_bodies() {
         drain_holes: 0,
         ..HollowOptions::default()
     };
-    let h = hollow(&part, &opts).unwrap();
+    let h = hollow(&part, &opts, &JobCtx::new()).unwrap();
     // The middle of the overlap: one cavity, so as many faces up as down above it.
     let p = Vec3::new(4.1, 3.2, 17.0);
     let turns: i32 = (h.mesh.triangles.iter())
@@ -179,7 +205,7 @@ fn hollow_overlapping_bodies() {
 fn hollow_box_wall_and_drains() {
     let solid = cube(30.0);
     let opts = HollowOptions::default();
-    let h = hollow(&solid, &opts).unwrap();
+    let h = hollow(&solid, &opts, &JobCtx::new()).unwrap();
     assert_watertight(&h.mesh);
     assert_eq!(h.cavities.len(), 1);
     assert_eq!(h.holes.len(), 2);
@@ -203,6 +229,7 @@ fn hollow_box_wall_and_drains() {
             drain_holes: 0,
             ..opts
         },
+        &JobCtx::new(),
     )
     .unwrap();
     assert_eq!(connected_surfaces(&sealed.mesh), 2);
@@ -210,7 +237,12 @@ fn hollow_box_wall_and_drains() {
 
 #[test]
 fn hollow_sphere_wall() {
-    let h = hollow(&uv_sphere(15.0, 64, 48), &HollowOptions::default()).unwrap();
+    let h = hollow(
+        &uv_sphere(15.0, 64, 48),
+        &HollowOptions::default(),
+        &JobCtx::new(),
+    )
+    .unwrap();
     assert_watertight(&h.mesh);
     for v in &h.cavities[0].vertices {
         assert!(

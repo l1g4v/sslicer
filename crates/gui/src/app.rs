@@ -482,12 +482,12 @@ impl App {
         &mut self,
         ui: &Context,
         label: impl Into<String>,
-        work: impl FnOnce(&mut Project) -> sslicer_core::Result<T> + Send + 'static,
+        work: impl FnOnce(&mut Project, &JobCtx) -> sslicer_core::Result<T> + Send + 'static,
         then: impl FnOnce(&mut App, T) + Send + 'static,
     ) {
         let mut project = self.project.clone();
-        self.spawn(ui, label, move |_| {
-            let v = work(&mut project)?;
+        self.spawn(ui, label, move |job| {
+            let v = work(&mut project, job)?;
             Ok(Box::new(move |app: &mut App| {
                 app.commit(project);
                 then(app, v);
@@ -495,7 +495,7 @@ impl App {
         });
     }
 
-    /// Slicing stops at the next layer. Other work cannot be interrupted: it runs
+    /// Slicing and hollowing stop soon. Other work cannot be interrupted: it runs
     /// out in the background and its result is dropped.
     pub fn cancel(&mut self) {
         if let Some(job) = self.job.take() {
@@ -548,7 +548,7 @@ impl App {
         self.spawn_edit(
             ui,
             label,
-            move |p| p.import(&path, plate),
+            move |p, _| p.import(&path, plate),
             |app, ids| {
                 app.selected = ids.first().copied();
                 app.step = app.step.max_import();
@@ -759,7 +759,7 @@ impl App {
         self.spawn_edit(
             ui,
             "Generating supports",
-            move |p| {
+            move |p, _| {
                 ids.iter()
                     .try_for_each(|&id| p.generate_supports(id, params.clone()))
             },
@@ -777,7 +777,7 @@ impl App {
         self.spawn_edit(
             ui,
             "Applying support edits",
-            move |p| p.set_supports(part, set),
+            move |p, _| p.set_supports(part, set),
             |_, ()| {},
         );
     }
@@ -1516,7 +1516,7 @@ pub(crate) mod tests {
         h.state_mut().spawn_edit(
             &ctx,
             "Testing",
-            |p| {
+            |p, _| {
                 std::thread::sleep(Duration::from_millis(200));
                 p.add("cube", sslicer_core::cube(5.0), 0);
                 Ok(())
@@ -1560,7 +1560,7 @@ pub(crate) mod tests {
             h.state_mut().spawn_edit(
                 &ctx,
                 "Testing",
-                move |p| {
+                move |p, _| {
                     let _ = held.recv();
                     p.add("late", sslicer_core::cube(5.0), 0);
                     Ok(())
@@ -2193,7 +2193,7 @@ pub(crate) mod tests {
         app.params.sigma_film_kpa = 33.0;
         app.hollow.wall = 1.5;
         let opts = app.hollow;
-        app.edit(|p| p.hollow(first, &opts));
+        app.edit(|p| p.hollow(first, &opts, &JobCtx::new()));
         let mut holes = app.project.get(first).unwrap().holes.clone();
         assert!(!holes.is_empty(), "{:?}", app.project.get(first));
         holes.pop();

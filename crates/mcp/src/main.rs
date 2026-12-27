@@ -488,12 +488,12 @@ impl Server {
     async fn edit(
         &self,
         rc: &RequestContext<RoleServer>,
-        work: impl FnOnce(&mut Project) -> Outcome<Value> + Send + 'static,
+        work: impl FnOnce(&mut Project, &JobCtx) -> Outcome<Value> + Send + 'static,
     ) -> ToolResult {
         let mut state = self.state.lock().await;
         let mut project = state.project.clone();
-        let done = blocking(rc, move |_| {
-            let result = work(&mut project)?;
+        let done = blocking(rc, move |job| {
+            let result = work(&mut project, job)?;
             let scene = scene_json(&project, None);
             Ok((project, result, scene))
         });
@@ -520,7 +520,7 @@ impl Server {
             Ok(path) => path,
             Err(e) => return reply(Err(e)),
         };
-        self.edit(&rc, move |p| {
+        self.edit(&rc, move |p, _| {
             // `plate` is the bed index; importing past the current beds creates
             // them, so only wildly out-of-range values are rejected.
             if a.plate > p.beds.len() + 31 {
@@ -544,7 +544,7 @@ impl Server {
         Parameters(a): Parameters<BedArgs>,
         rc: RequestContext<RoleServer>,
     ) -> ToolResult {
-        self.edit(&rc, move |p| match a.action.as_str() {
+        self.edit(&rc, move |p, _| match a.action.as_str() {
             "add" => {
                 let i = p.add_bed(a.name);
                 Ok(json!({ "bed": i, "name": p.beds[i].name.clone() }))
@@ -614,7 +614,7 @@ impl Server {
         Parameters(a): Parameters<TransformArgs>,
         rc: RequestContext<RoleServer>,
     ) -> ToolResult {
-        self.edit(&rc, move |p| {
+        self.edit(&rc, move |p, _| {
             let mut t = Transform::identity();
             let mut shape = false;
             if let Some(r) = a.rotate_deg {
@@ -685,7 +685,7 @@ impl Server {
             .await;
             return reply(all.map(|all| json!({ "candidates": list(&all) })));
         }
-        self.edit(&rc, move |p| {
+        self.edit(&rc, move |p, _| {
             let all = p
                 .orientations(a.part, &OrientWeights::default())
                 .map_err(text)?;
@@ -705,7 +705,7 @@ impl Server {
         Parameters(a): Parameters<ArrangeArgs>,
         rc: RequestContext<RoleServer>,
     ) -> ToolResult {
-        self.edit(&rc, move |p| {
+        self.edit(&rc, move |p, _| {
             let printer = find_printer(&a.printer)?;
             let plates = p.arrange(&printer, a.gap_mm.unwrap_or(5.0)).map_err(text)?;
             Ok(json!({ "plates": plates }))
@@ -720,7 +720,7 @@ impl Server {
         Parameters(a): Parameters<PartArgs>,
         rc: RequestContext<RoleServer>,
     ) -> ToolResult {
-        self.edit(&rc, move |p| {
+        self.edit(&rc, move |p, _| {
             let r = p.repair(a.part, &RepairOptions::default()).map_err(text)?;
             Ok(json!({
                 "vertices_merged": r.welded,
@@ -739,7 +739,7 @@ impl Server {
         Parameters(a): Parameters<HollowArgs>,
         rc: RequestContext<RoleServer>,
     ) -> ToolResult {
-        self.edit(&rc, move |p| {
+        self.edit(&rc, move |p, job| {
             let d = HollowOptions::default();
             let opts = HollowOptions {
                 wall: a.wall_mm.unwrap_or(d.wall),
@@ -758,7 +758,7 @@ impl Server {
                         .into(),
                 );
             }
-            let (cavities, holes) = p.hollow(a.part, &opts).map_err(text)?;
+            let (cavities, holes) = p.hollow(a.part, &opts, job).map_err(text)?;
             Ok(json!({ "cavities": cavities, "drain_holes": holes }))
         })
         .await
@@ -771,7 +771,7 @@ impl Server {
         Parameters(a): Parameters<DrainArgs>,
         rc: RequestContext<RoleServer>,
     ) -> ToolResult {
-        self.edit(&rc, move |p| {
+        self.edit(&rc, move |p, _| {
             let hole = DrainHole {
                 position: point(a.position)?,
                 direction: point(a.direction)?,
@@ -839,7 +839,7 @@ impl Server {
         let Some((id, mesh, plan, printer)) = self.state.lock().await.plan.take() else {
             return reply(Err("no plan: call split_plan first".into()));
         };
-        self.edit(&rc, move |p| {
+        self.edit(&rc, move |p, _| {
             if !Arc::ptr_eq(&p.get(id).map_err(text)?.mesh, &mesh) {
                 return Err("the part changed since split_plan; plan again".into());
             }
@@ -857,7 +857,7 @@ impl Server {
         Parameters(a): Parameters<SupportArgs>,
         rc: RequestContext<RoleServer>,
     ) -> ToolResult {
-        self.edit(&rc, move |p| {
+        self.edit(&rc, move |p, _| {
             let preset = named("preset", a.preset.as_deref().unwrap_or("medium"))?;
             let mut params = SupportParams::preset(preset);
             if let Some(id) = &a.printer {
@@ -893,7 +893,7 @@ impl Server {
         Parameters(a): Parameters<EditSupportArgs>,
         rc: RequestContext<RoleServer>,
     ) -> ToolResult {
-        self.edit(&rc, move |p| {
+        self.edit(&rc, move |p, _| {
             if a.remove_all {
                 p.clear_supports(a.part).map_err(text)?;
                 return Ok(json!({}));
@@ -1146,7 +1146,7 @@ impl Server {
             Err(e) => return reply(Err(e)),
         };
         let settings = self.settings.clone();
-        self.edit(&rc, move |p| {
+        self.edit(&rc, move |p, _| {
             let (project, setup) = Project::open(&path).map_err(text)?;
             *settings.lock().map_err(text)? = setup.settings;
             *p = project;
@@ -1162,7 +1162,7 @@ impl Server {
         Parameters(a): Parameters<PartArgs>,
         rc: RequestContext<RoleServer>,
     ) -> ToolResult {
-        self.edit(&rc, move |p| {
+        self.edit(&rc, move |p, _| {
             p.remove(a.part).map_err(text)?;
             Ok(json!({}))
         })

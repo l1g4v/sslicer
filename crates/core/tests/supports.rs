@@ -1,7 +1,7 @@
 use glam::Vec3;
 use sslicer_core::support::geom::{append, frustum};
 use sslicer_core::support::*;
-use sslicer_core::{Mesh, cube, uv_sphere};
+use sslicer_core::{JobCtx, Mesh, cube, uv_sphere};
 
 fn boxed(min: Vec3, max: Vec3) -> Mesh {
     let s = max - min;
@@ -190,7 +190,7 @@ fn suction_cups_need_a_vent() {
             ..Default::default()
         };
         lift(
-            &sslicer_core::prep::hollow::hollow(&solid, &opts)
+            &sslicer_core::prep::hollow::hollow(&solid, &opts, &JobCtx::new())
                 .unwrap()
                 .mesh,
             5.0,

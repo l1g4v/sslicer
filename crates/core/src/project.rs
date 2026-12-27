@@ -546,9 +546,14 @@ impl Project {
 
     /// Hollows a part and cuts drain holes, which join the part's editable
     /// holes. Returns `(cavities, new holes)`.
-    pub fn hollow(&mut self, id: u32, opts: &HollowOptions) -> Result<(usize, usize)> {
+    pub fn hollow(
+        &mut self,
+        id: u32,
+        opts: &HollowOptions,
+        ctx: &JobCtx,
+    ) -> Result<(usize, usize)> {
         let item = self.get_mut(id)?;
-        let out = hollow(item.source(), opts)?;
+        let out = hollow(item.source(), opts, ctx)?;
         let counts = (out.cavities.len(), out.holes.len());
         let holes = [item.holes.as_slice(), &out.holes].concat();
         item.compose(Arc::new(out.shell), holes)?;

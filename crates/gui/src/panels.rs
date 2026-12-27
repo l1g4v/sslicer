@@ -779,7 +779,7 @@ impl App {
                 self.spawn_edit(
                     ctx,
                     "Repairing",
-                    move |p| p.repair(id, &opts),
+                    move |p, _| p.repair(id, &opts),
                     |app, r| {
                         app.notice = Some(Notice::Info(format!(
                             "Repaired: {} points merged, {} faces removed, {} flipped, {} holes \
@@ -834,7 +834,7 @@ impl App {
                     self.spawn_edit(
                         ctx,
                         "Hollowing",
-                        move |p| p.hollow(id, &opts),
+                        move |p, job| p.hollow(id, &opts, job),
                         |app, (cavities, holes)| {
                             app.notice = Some(Notice::Info(format!(
                                 "Hollowed: {cavities} cavities, {holes} drain holes."
@@ -1227,7 +1227,7 @@ impl App {
             self.spawn_edit(
                 ctx,
                 "Splitting",
-                move |p| {
+                move |p, _| {
                     p.apply_split(id, &plan)?;
                     p.arrange(&printer, gap)
                 },

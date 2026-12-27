@@ -7,7 +7,7 @@ use sslicer_core::prep::split::{SplitSettings, plan_split};
 use sslicer_core::prep::volume;
 use sslicer_core::project::{Project, Settings, Setup};
 use sslicer_core::support::{SupportParams, SupportSet, lift};
-use sslicer_core::{cube, uv_sphere};
+use sslicer_core::{JobCtx, cube, uv_sphere};
 
 fn supports(params: SupportParams) -> sslicer_core::Mesh {
     let part = lift(&cube(20.0), params.z_lift_mm);
@@ -118,7 +118,7 @@ fn head_tilt_changes_the_geometry_on_a_curved_part() {
 #[test]
 fn hollowing_parameters_change_the_geometry() {
     let part = cube(20.0);
-    let run = |o: HollowOptions| hollow(&part, &o).unwrap();
+    let run = |o: HollowOptions| hollow(&part, &o, &JobCtx::new()).unwrap();
     let base = run(HollowOptions::default());
     let thick = run(HollowOptions {
         wall: 4.0,
@@ -138,10 +138,12 @@ fn hollowing_parameters_change_the_geometry() {
         min_cavity_mm3: 10_000.0,
         ..HollowOptions::default()
     };
-    assert!(hollow(&part, &solid_only).is_err());
+    assert!(hollow(&part, &solid_only, &JobCtx::new()).is_err());
     opts.infill.spacing_mm = 1.0;
     opts.infill.strut_diameter_mm = 0.3;
-    let e = hollow(&cube(60.0), &opts).unwrap_err().to_string();
+    let e = hollow(&cube(60.0), &opts, &JobCtx::new())
+        .unwrap_err()
+        .to_string();
     assert!(e.contains("infill spacing"), "{e}");
 }
 
@@ -170,7 +172,9 @@ fn other_modifier_parameters_change_the_output() {
             voxel: Some(v),
             ..HollowOptions::default()
         };
-        hollow(&uv_sphere(12.0, 48, 32), &opts).unwrap().mesh
+        hollow(&uv_sphere(12.0, 48, 32), &opts, &JobCtx::new())
+            .unwrap()
+            .mesh
     };
     assert_ne!(voxel(0.4).vertices.len(), voxel(1.0).vertices.len());
 
