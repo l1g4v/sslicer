@@ -2217,6 +2217,8 @@ impl App {
                 .resizable(true)
                 .default_size(ui.available_width() * 0.55)
                 .min_size(320.0)
+                // Leave at least 240 px for the 3D view beside it.
+                .max_size((ui.available_width() - 240.0).max(320.0))
                 .show(ui, |ui| self.layer_panel(ui));
         }
         self.view3d(ui);
@@ -2420,19 +2422,29 @@ impl App {
                             "Save the project, save it elsewhere",
                         ),
                         ("Ctrl+1 to Ctrl+5", "Go to a step"),
+                        (
+                            "0 to 6",
+                            "Preset views: default, top, bottom, front, back, left, right",
+                        ),
                         ("Ctrl+Z, Ctrl+Shift+Z", "Undo, redo"),
                         ("Ctrl+D, Delete", "Duplicate, remove the part"),
-                        ("M, R, S", "Move, rotate, scale (Prepare)"),
+                        ("M, R, S, L", "Move, rotate, scale, lay flat (Prepare)"),
                         ("Shift while rotating", "15° steps"),
                         ("Delete", "Remove selected contacts (Support)"),
-                        ("Up, Down, Page Up, Page Down", "Change layer (Slice)"),
+                        ("Ctrl+A", "Select all contacts (Support)"),
+                        ("Enter", "Apply support edits (Support)"),
+                        ("Right-click", "Remove a contact (Support)"),
+                        (
+                            "Up, Down, Page Up, Page Down",
+                            "Change layer (Slice); Shift moves five at a time",
+                        ),
                         (
                             "I",
                             "Inspect inside; Up, Down, Page Up, Page Down move the cut",
                         ),
                         ("F, Home", "Focus the part, reset the view"),
                         ("Tab, Space", "Walk through the controls, press one"),
-                        ("Esc", "Cancel the running task"),
+                        ("Esc", "Cancel a task, or leave the current tool"),
                         ("Right drag, middle drag, wheel", "Turn, pan, zoom"),
                     ] {
                         ui.label(RichText::new(key).strong());

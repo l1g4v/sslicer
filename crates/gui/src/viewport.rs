@@ -137,6 +137,16 @@ impl App {
             {
                 self.click(rect, at, shift);
             }
+            // Right-click removes a contact; a right drag still turns the view.
+            let right_dragged = response.drag_started_by(PointerButton::Secondary)
+                || response.dragged_by(PointerButton::Secondary)
+                || response.drag_stopped_by(PointerButton::Secondary);
+            if response.clicked_by(PointerButton::Secondary)
+                && !right_dragged
+                && let Some(at) = response.interact_pointer_pos()
+            {
+                self.remove_anchor_at(rect, at);
+            }
         } else {
             self.drag = None;
             if response.dragged_by(PointerButton::Primary) {
@@ -461,6 +471,19 @@ impl App {
                 set.zones.push(region);
             }
         });
+    }
+
+    /// Right-click removes the contact under the pointer.
+    fn remove_anchor_at(&mut self, rect: Rect, at: Pos2) {
+        if self.step != Step::Support {
+            return;
+        }
+        if let Some(id) = self.pick_anchor(rect, at) {
+            self.anchors.remove(&id);
+            self.edit_anchors(|set| {
+                set.delete(id);
+            });
+        }
     }
 
     fn markers(&mut self) -> Vec<(Arc<Mesh>, [f32; 3])> {
