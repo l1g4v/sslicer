@@ -5,7 +5,6 @@ use std::sync::Arc;
 use eframe::egui::{self, Color32, PointerButton, Pos2, Rect, Sense, Stroke, Ui};
 use eframe::egui_wgpu;
 use glam::{Mat4, Quat, Vec3};
-use sslicer_core::prep::hollow::DrainHole;
 use sslicer_core::support::{Kind, Region, SupportSet, geom};
 use sslicer_core::{Mesh, Transform, uv_sphere};
 
@@ -155,7 +154,7 @@ impl App {
 
     /// Nearest visible part under the pointer: `(id, point, triangle)`. There is
     /// no triangle on a cut face, where the clipping height goes through solid.
-    fn pick(&self, rect: Rect, at: Pos2) -> Option<(u32, Vec3, Option<usize>)> {
+    pub(crate) fn pick(&self, rect: Rect, at: Pos2) -> Option<(u32, Vec3, Option<usize>)> {
         let (o, d) = self.camera.ray(rect, at);
         let clip = self.clip_z();
         self.project
@@ -400,25 +399,11 @@ impl App {
             }
             return;
         }
-        let hit = self.pick(rect, at);
         if self.tool == Tool::Drain && self.step == Step::Prepare {
-            if let Some((id, point, Some(tri))) = hit
-                && let Ok(item) = self.project.get(id)
-            {
-                let m = &item.mesh;
-                let n = geom::normal(&m.triangles[tri].map(|v| m.vertices[v as usize]));
-                // Starts 1 mm outside; automatic depth passes the wall by 1 mm.
-                let hole = DrainHole {
-                    position: point + n,
-                    direction: -n,
-                    diameter: self.hollow.drain_diameter,
-                    depth: self.hollow.drain_depth_mm.unwrap_or(self.hollow.wall + 2.0),
-                };
-                self.edit(|p| p.drill(id, hole));
-                self.selected = Some(id);
-            }
+            self.click_hole(rect, at);
             return;
         }
+        let hit = self.pick(rect, at);
         match hit {
             Some((id, point, tri)) => {
                 if self.selected == Some(id) && self.step == Step::Support && tri.is_some() {
@@ -726,9 +711,14 @@ impl App {
                 }
             }
         }
+        if self.step == Step::Prepare && self.plan.is_none() {
+            self.hole_overlay(&painter, rect);
+        }
         let hint = match (self.step, self.tool) {
             _ if self.project.items.is_empty() => "",
-            (Step::Prepare, Tool::Drain) => "Click the surface to cut a drain hole. Esc to stop.",
+            (Step::Prepare, Tool::Drain) => {
+                "Click the surface to place a hole, or a hole to change it. Esc to stop."
+            }
             (Step::Support, _) if self.anchor_set().is_some() => {
                 "Click the part to add a support, click a dot to select it, drag a dot to move \
                  it. Shift+drag selects several."

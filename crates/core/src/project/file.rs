@@ -12,12 +12,16 @@ use super::{Item, Project, Settings, bad};
 use crate::error::{Error, MAX_FILE_SIZE, Result};
 use crate::export::{check_target, write_atomic};
 use crate::mesh::Mesh;
+use crate::prep::hollow::DrainHole;
 use crate::profile::Resin;
 use crate::support::SupportSet;
 
 /// File extension without the dot.
 pub const EXTENSION: &str = "sslicer";
 const VERSION: u32 = 1;
+/// Projects with editable holes: older builds would silently drop them. 2 is
+/// left to the multi-plate format.
+const HOLES_VERSION: u32 = 3;
 
 /// Choices saved next to the parts.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -46,6 +50,9 @@ struct Part {
     name: String,
     plate: usize,
     supports: Option<SupportSet>,
+    /// Cut into the stored mesh again on open.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    holes: Vec<DrainHole>,
 }
 
 fn mesh_name(index: usize) -> String {
@@ -96,7 +103,11 @@ impl Project {
             s.validate().map_err(bad)?;
         }
         let head = Head {
-            version: VERSION,
+            version: if self.items.iter().any(|i| !i.holes.is_empty()) {
+                HOLES_VERSION
+            } else {
+                VERSION
+            },
             setup: setup.clone(),
             parts: (self.items.iter())
                 .map(|i| Part {
@@ -104,6 +115,7 @@ impl Project {
                     name: i.name.clone(),
                     plate: i.plate,
                     supports: i.supports.as_ref().map(|s| s.set.clone()),
+                    holes: i.holes.clone(),
                 })
                 .collect(),
         };
@@ -118,7 +130,7 @@ impl Project {
         let text = toml::to_string(&head).map_err(|e| fail(&e))?;
         add("project.toml", text.as_bytes())?;
         for (n, item) in self.items.iter().enumerate() {
-            add(&mesh_name(n), &encode(&item.mesh))?;
+            add(&mesh_name(n), &encode(item.source()))?;
         }
         let bytes = zip.finish().map_err(|e| fail(&e))?.into_inner();
         write_atomic(path, &bytes)
@@ -146,7 +158,7 @@ impl Project {
             .ok_or_else(|| broken("not an sslicer project"))?;
         let head: Head =
             toml::from_str(&head).map_err(|e| broken(&format!("damaged project: {e}")))?;
-        if head.version != VERSION {
+        if ![VERSION, HOLES_VERSION].contains(&head.version) {
             return Err(broken("made by a newer version of sslicer"));
         }
         if let Some(resin) = &head.setup.resin {
@@ -161,6 +173,7 @@ impl Project {
             let mesh = read(&mut zip, &mesh_name(n), &mut left)
                 .and_then(|b| decode(&b))
                 .ok_or_else(|| broken(&format!("the mesh of \"{}\" is damaged", part.name)))?;
+            let min_z = mesh.bounds().map_or(0.0, |b| b.min.z);
             if part.plate > count || part.id >= u32::MAX / 2 || project.get(part.id).is_ok() {
                 return Err(broken("damaged project: bad part id or plate"));
             }
@@ -171,8 +184,22 @@ impl Project {
                 supports: None,
                 plate: part.plate,
                 defects: (0, 0),
+                holes: Vec::new(),
+                source: None,
             };
             item.set_mesh(mesh);
+            if !part.holes.is_empty() {
+                for h in &part.holes {
+                    h.validate().map_err(|e| broken(&e))?;
+                }
+                // `set_mesh` rested the mesh on the plate; the holes follow.
+                let dz = item.mesh.bounds().map_or(0.0, |b| b.min.z) - min_z;
+                let holes = part.holes.iter().map(|h| DrainHole {
+                    position: h.position + Vec3::Z * dz,
+                    ..*h
+                });
+                item.compose(item.mesh.clone(), holes.collect())?;
+            }
             project.items.push(item);
             project.next_id = project.next_id.max(part.id);
             if let Some(set) = part.supports {

@@ -63,6 +63,11 @@ pub struct Item {
     pub plate: usize,
     /// Open and over-shared edges; not `(0, 0)` means the mesh needs repair.
     pub defects: (usize, usize),
+    /// Editable holes, already cut into `mesh`; change them with
+    /// [`Project::set_holes`].
+    pub holes: Vec<DrainHole>,
+    /// `mesh` without the holes; `None` when there are none.
+    source: Option<Arc<Mesh>>,
 }
 
 impl Item {
@@ -78,6 +83,11 @@ impl Item {
         }
     }
 
+    /// The surface the holes are cut from; `mesh` itself when there are none.
+    pub fn source(&self) -> &Arc<Mesh> {
+        self.source.as_ref().unwrap_or(&self.mesh)
+    }
+
     /// True when the item leaves the printer's build volume.
     pub fn out_of_bounds(&self, printer: &Printer) -> bool {
         !export::fits(&self.bounds(), printer)
@@ -87,7 +97,45 @@ impl Item {
     fn set_mesh(&mut self, mesh: Mesh) {
         self.defects = edge_defects(&mesh);
         self.mesh = Arc::new(lift(&mesh, 0.0));
+        (self.supports, self.source, self.holes) = (None, None, Vec::new());
+    }
+
+    /// Cuts `holes` into `source` and rests the result on the plate. Removes
+    /// supports. Nothing changes on error.
+    fn compose(&mut self, source: Arc<Mesh>, holes: Vec<DrainHole>) -> Result<()> {
+        if holes.is_empty() {
+            self.mesh = source;
+            self.source = None;
+        } else {
+            let mesh = drill(&source, &holes)?;
+            if mesh.triangles.is_empty() {
+                return Err(bad("the holes would remove the whole part"));
+            }
+            self.mesh = Arc::new(mesh);
+            self.source = Some(source);
+        }
+        self.holes = holes;
+        self.defects = edge_defects(&self.mesh);
         self.supports = None;
+        self.rest_at(0.0);
+        Ok(())
+    }
+
+    /// Moves mesh, source and holes up or down so the mesh starts at `z`.
+    fn rest_at(&mut self, z: f32) {
+        let dz = z - self.mesh.bounds().map_or(z, |b| b.min.z);
+        if dz == 0.0 {
+            return;
+        }
+        self.mesh = Arc::new(lift(&self.mesh, z));
+        if let Some(s) = &mut self.source {
+            let up = Vec3::Z * dz;
+            *s = Arc::new(Mesh::new(
+                s.vertices.iter().map(|&v| v + up).collect(),
+                s.triangles.clone(),
+            ));
+        }
+        self.holes.iter_mut().for_each(|h| h.position.z += dz);
     }
 
     /// Moves part and supports by a translation in XY and/or a turn about Z.
@@ -101,6 +149,11 @@ impl Item {
             ))
         };
         self.mesh = moved(&self.mesh);
+        self.source = self.source.as_deref().map(moved);
+        for h in &mut self.holes {
+            h.position = at(h.position);
+            h.direction = t.apply_vector(h.direction);
+        }
         if let Some(old) = &self.supports {
             let mut s = Supported::clone(old);
             s.mesh = moved(&s.mesh);
@@ -176,6 +229,8 @@ impl Project {
             supports: None,
             plate,
             defects: (0, 0),
+            holes: Vec::new(),
+            source: None,
         };
         item.set_mesh(mesh);
         self.items.push(item);
@@ -264,10 +319,23 @@ impl Project {
         let about = Transform::translation(c)
             .then(t)
             .then(Transform::translation(-c));
-        let defects = item.defects;
-        let mesh = item.mesh.transformed(&about);
-        item.mesh = Arc::new(lift(&mesh, 0.0));
-        (item.supports, item.defects) = (None, defects);
+        if item.holes.is_empty() {
+            item.mesh = Arc::new(lift(&item.mesh.transformed(&about), 0.0));
+            item.supports = None;
+        } else {
+            // Holes keep their width; their depth stretches with the part.
+            let holes = item.holes.iter().map(|h| {
+                let along = about.apply_vector(h.direction.normalize());
+                DrainHole {
+                    position: about.apply_point(h.position),
+                    direction: along.normalize(),
+                    depth: h.depth * along.length(),
+                    ..*h
+                }
+            });
+            let (source, holes) = (item.source().transformed(&about), holes.collect());
+            item.compose(Arc::new(source), holes)?;
+        }
         Ok(())
     }
 
@@ -320,33 +388,48 @@ impl Project {
         Ok(plates.len())
     }
 
-    /// Basic mesh repair.
+    /// Basic mesh repair. Editable holes stay editable.
     pub fn repair(&mut self, id: u32, opts: &RepairOptions) -> Result<RepairReport> {
         opts.validate().map_err(Error::Prep)?;
         let item = self.get_mut(id)?;
-        let (mesh, report) = repair(&item.mesh, opts)?;
-        item.set_mesh(mesh);
+        let (mesh, report) = repair(item.source(), opts)?;
+        let holes = item.holes.clone();
+        item.compose(Arc::new(mesh), holes)?;
         Ok(report)
     }
 
-    /// Hollows a part and cuts drain holes. Returns `(cavities, holes)`.
+    /// Hollows a part and cuts drain holes, which join the part's editable
+    /// holes. Returns `(cavities, new holes)`.
     pub fn hollow(&mut self, id: u32, opts: &HollowOptions) -> Result<(usize, usize)> {
         let item = self.get_mut(id)?;
-        let out = hollow(&item.mesh, opts)?;
+        let out = hollow(item.source(), opts)?;
         let counts = (out.cavities.len(), out.holes.len());
-        item.set_mesh(out.mesh);
+        let holes = [item.holes.as_slice(), &out.holes].concat();
+        item.compose(Arc::new(out.shell), holes)?;
         Ok(counts)
     }
 
-    /// Cuts a drain hole by hand.
+    /// Adds one hole by hand.
     pub fn drill(&mut self, id: u32, hole: DrainHole) -> Result<()> {
+        let mut holes = self.get(id)?.holes.clone();
+        holes.push(hole);
+        self.set_holes(id, holes)
+    }
+
+    /// Replaces the editable holes of a part, cutting them into the surface
+    /// without holes. Removes supports. Nothing changes on error.
+    pub fn set_holes(&mut self, id: u32, holes: Vec<DrainHole>) -> Result<()> {
         let item = self.get_mut(id)?;
-        let mesh = drill(&item.mesh, &[hole])?;
-        if (volume(&mesh) - volume(&item.mesh)).abs() < 1e-3 {
-            return Err(bad("the drain hole does not touch the part"));
+        let source = item.source().clone();
+        let full = volume(&source);
+        for h in &holes {
+            h.validate().map_err(Error::Prep)?;
+            // New or changed holes must cut something.
+            if !item.holes.contains(h) && (full - volume(&drill(&source, &[*h])?)).abs() < 1e-3 {
+                return Err(bad("the hole does not touch the part"));
+            }
         }
-        item.set_mesh(mesh);
-        Ok(())
+        item.compose(source, holes)
     }
 
     /// Plans a split into parts that fit the printer; changes nothing.
@@ -400,6 +483,7 @@ impl Project {
         let built = set.build(&part);
         let report = validate(&part, &set, &built);
         let item = self.get_mut(id)?;
+        item.rest_at(set.params.z_lift_mm);
         item.mesh = Arc::new(part);
         item.supports = Some(Arc::new(Supported {
             set,
@@ -414,7 +498,7 @@ impl Project {
     pub fn clear_supports(&mut self, id: u32) -> Result<()> {
         let item = self.get_mut(id)?;
         if item.supports.take().is_some() {
-            item.mesh = Arc::new(lift(&item.mesh, 0.0));
+            item.rest_at(0.0);
         }
         Ok(())
     }

@@ -18,6 +18,7 @@ use sslicer_core::support::{Preset, SupportParams, SupportSet};
 use sslicer_core::{Device, JobCtx, Mesh, Printer, Resin, SliceOptions, profile};
 
 use crate::camera::Camera;
+use crate::holes::HoleDraft;
 use crate::inspect::Inspector;
 use crate::layer;
 
@@ -47,7 +48,7 @@ pub enum Tool {
     Move,
     Rotate,
     Scale,
-    /// Click the surface to cut a drain hole.
+    /// Click the surface to place a drain hole, or a hole to change it.
     Drain,
 }
 
@@ -121,6 +122,7 @@ pub struct App {
     pub params: SupportParams,
     pub draft: Option<Draft>,
     pub anchors: BTreeSet<u32>,
+    pub hole: Option<HoleDraft>,
 
     pub options: SliceOptions,
     pub sliced: Option<Arc<Sliced>>,
@@ -195,6 +197,7 @@ impl App {
             preset: Preset::Medium,
             draft: None,
             anchors: BTreeSet::new(),
+            hole: None,
             options: SliceOptions {
                 device: Device::Auto,
                 antialias: 4,
@@ -319,6 +322,7 @@ impl App {
             self.selected = first.map(|i| i.id);
         }
         self.draft = None;
+        self.hole = None;
         self.anchors.clear();
         self.plan = None;
         self.orientations = None;
@@ -926,7 +930,9 @@ impl App {
             }
         }
         if pressed(Modifiers::NONE, Key::Delete) {
-            if self.step == Step::Support {
+            if self.tool == Tool::Drain {
+                self.delete_hole(); // Never the whole part while working on holes.
+            } else if self.step == Step::Support {
                 if !self.anchors.is_empty() {
                     self.delete_anchors();
                 }
@@ -955,6 +961,10 @@ impl App {
         self.queue.extend(dropped);
         self.next_import(&ctx);
         self.shortcuts(&ctx);
+        // A hole draft ends with the tool or the part it belongs to.
+        self.hole = self
+            .hole
+            .filter(|h| self.tool == Tool::Drain && self.selected == Some(h.part));
         self.top_bar(ui);
         self.status_bar(ui);
         self.side_panel(ui);

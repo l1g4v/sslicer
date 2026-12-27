@@ -27,6 +27,8 @@ This makes three programs in `target/release`: `sslicer-gui`, `sslicer-mcp` and 
 
 Before slicing, "Inspect inside" above the 3D view (or I) cuts the plate open at a height and shows that layer's cross-section. Drag the slider, type a height in mm, or use Up, Down, Page Up and Page Down. It changes only the view, never the model or the print file. Once the plate is sliced, the Slice step shows the finished layers instead.
 
+Holes: in the Prepare step, open "Hollow and drain holes", press "Place a hole" and click the surface. A white outline previews the hole; set diameter, depth or position, then "Apply hole". Click a listed hole (or its mouth in the view) to move, resize or delete it, also while inspecting inside. Holes, including the automatic drain holes, are saved with the project and can be removed to get the surface back. Applying a change removes the part's supports. Holes already present in an imported model are part of its surface and cannot be removed, and splitting a part makes its holes permanent. Projects with holes need this version or newer to open.
+
 Press F1 for keys and mouse controls. Undo is Ctrl+Z. Ctrl+S saves the project (`.sslicer`): parts, plates, editable supports, printer and resin.
 
 The same from a terminal:

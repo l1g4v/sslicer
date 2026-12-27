@@ -103,7 +103,7 @@ impl HollowOptions {
 }
 
 /// A cylindrical drain hole.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DrainHole {
     /// Start point, on or just outside the surface.
     pub position: Vec3,
@@ -115,6 +115,24 @@ pub struct DrainHole {
     pub depth: f32,
 }
 
+impl DrainHole {
+    /// Checks a hole placed or edited by the user.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if !(0.5..=50.0).contains(&self.diameter) {
+            return Err("hole diameter must be between 0.5 and 50 mm".into());
+        }
+        if !(0.1..=1000.0).contains(&self.depth) {
+            return Err("hole depth must be between 0.1 and 1000 mm".into());
+        }
+        if !(self.position.is_finite() && self.direction.is_finite())
+            || self.direction.normalize_or_zero() == Vec3::ZERO
+        {
+            return Err("hole position or direction is invalid".into());
+        }
+        Ok(())
+    }
+}
+
 /// Result of [`hollow`].
 #[derive(Debug, Clone)]
 pub struct Hollowed {
@@ -124,6 +142,8 @@ pub struct Hollowed {
     pub cavities: Vec<Mesh>,
     /// Drain holes that were cut.
     pub holes: Vec<DrainHole>,
+    /// The shell before the holes were cut.
+    pub shell: Mesh,
 }
 
 /// Hollows `mesh` and cuts drain holes.
@@ -179,7 +199,8 @@ pub fn hollow(mesh: &Mesh, opts: &HollowOptions) -> Result<Hollowed> {
             });
         }
     }
-    let mut out = to_mesh(&shell);
+    let shell = to_mesh(&shell);
+    let mut out = shell.clone();
     if !holes.is_empty() {
         out = drill(&out, &holes)?;
         if shells(&out).len() > shells(mesh).len() {
@@ -190,6 +211,7 @@ pub fn hollow(mesh: &Mesh, opts: &HollowOptions) -> Result<Hollowed> {
         mesh: out,
         cavities: meshes,
         holes,
+        shell,
     })
 }
 

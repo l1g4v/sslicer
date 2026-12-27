@@ -549,7 +549,9 @@ impl App {
         }
 
         ui.add_space(4.0);
-        ui.collapsing("Hollow and drain holes", |ui| {
+        let holes =
+            egui::CollapsingHeader::new("Hollow and drain holes").open(self.hole.map(|_| true));
+        holes.show(ui, |ui| {
             Grid::new("hollow").num_columns(2).show(ui, |ui| {
                 number(ui, "Wall", &mut self.hollow.wall, 0.4, 20.0, " mm");
                 number(
@@ -592,6 +594,7 @@ impl App {
                     self.tool = if placing { Tool::Move } else { Tool::Drain };
                 }
             });
+            self.hole_panel(ui, id);
         });
         let outside = self.info_of(id).is_some_and(|i| {
             let (s, v) = (i.bounds.size(), self.printer.volume_mm);

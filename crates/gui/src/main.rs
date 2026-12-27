@@ -2,6 +2,7 @@
 
 mod app;
 mod camera;
+mod holes;
 mod inspect;
 mod layer;
 mod panels;
