@@ -173,7 +173,8 @@ pub struct App {
     /// Where "Check these" was drawn, to scroll back to it.
     pub warnings_rect: Option<egui::Rect>,
     /// Current step-through position of each warning kind.
-    pub problem_pos: BTreeMap<ProblemKind, usize>,
+    /// Per part; absent until first used.
+    pub problem_pos: BTreeMap<(u32, ProblemKind), usize>,
     pub camera: Camera,
     pub drag: Option<crate::viewport::Drag>,
     pub markers: crate::viewport::MarkerCache,
@@ -392,11 +393,12 @@ impl App {
         }
     }
 
-    /// True when Undo would do something now; a draft undoes its own edits.
+    /// True when Undo would do something now. A draft undoes its own edits, and
+    /// with none left Undo closes it.
     pub fn can_undo(&self) -> bool {
         self.job.is_none()
             && match &self.draft {
-                Some(d) => d.history.can_undo(),
+                Some(_) => true,
                 None => self.history.can_undo(),
             }
     }
@@ -411,17 +413,12 @@ impl App {
     }
 
     /// Steps through the positions of a warning kind, wrapping around.
-    pub fn cycle_problem(&mut self, kind: ProblemKind, dir: isize, count: usize) -> usize {
-        let i = self.problem_pos.entry(kind).or_default();
+    /// The first step goes to the first position, or backwards to the last.
+    pub fn cycle_problem(&mut self, kind: (u32, ProblemKind), dir: isize, count: usize) -> usize {
+        let first = if dir > 0 { count.max(1) - 1 } else { 0 };
+        let i = self.problem_pos.entry(kind).or_insert(first);
         *i = step_index(*i, dir, count);
         *i
-    }
-
-    /// Keeps the step-through position of `kind` inside a changed count.
-    pub fn clamp_problem(&mut self, kind: ProblemKind, count: usize) {
-        if let Some(i) = self.problem_pos.get_mut(&kind).filter(|i| **i >= count) {
-            *i %= count.max(1);
-        }
     }
 
     /// Edits the support anchors of the selected part without rebuilding yet.
@@ -939,7 +936,7 @@ impl App {
         }
         self.step = step;
         self.plan = None;
-        if self.tool == Tool::Drain {
+        if matches!(self.tool, Tool::Drain | Tool::LayFlat) {
             self.tool = Tool::Move;
         }
     }
@@ -1055,8 +1052,9 @@ impl App {
                 self.tool = Tool::Move;
             } else if self.inspected_z().is_some() {
                 self.toggle_inspect();
-            } else {
+            } else if self.step == Step::Support && !self.anchors.is_empty() {
                 self.anchors.clear();
+            } else {
                 self.notice = None;
             }
         }
@@ -1459,15 +1457,10 @@ pub(crate) mod tests {
         }
         assert_eq!(h.state().inspected_z(), Some(20.0));
 
-        // The top bar's layer slider steps one layer per arrow key once it has
-        // focus; the section panel carries its own vertical one.
-        h.get_all_by_role(egui::accesskit::Role::Slider)
-            .into_iter()
-            .next()
-            .unwrap()
-            .focus();
+        // The section's slider steps one layer per arrow key once it has focus.
+        h.get_by_role(egui::accesskit::Role::Slider).focus();
         h.run_steps(2);
-        assert!((key(&mut h, Key::ArrowLeft).unwrap() - 19.9).abs() < 1e-3);
+        assert!((key(&mut h, Key::ArrowDown).unwrap() - 19.9).abs() < 1e-3);
         h.get_by_label("Down").click();
         h.run_steps(2);
         assert!((h.state().inspected_z().unwrap() - 19.8).abs() < 1e-3);
@@ -1530,7 +1523,7 @@ pub(crate) mod tests {
             .edit(|p| {
                 let a = p.add("table", sslicer_core::cube(15.0), 0);
                 let b = p.add("block", sslicer_core::cube(15.0), 0);
-                p.move_by(b, 20.0, 0.0); // 5 mm apart
+                p.move_by(b, 20.0, 0.0)?; // 5 mm apart
                 Ok((a, b))
             })
             .unwrap();
@@ -1561,15 +1554,335 @@ pub(crate) mod tests {
     fn problem_stepping_wraps() {
         let mut app = app();
         // Three unreachable contacts: Next visits three positions, then wraps.
-        let seen: Vec<usize> = (0..4)
-            .map(|_| app.cycle_problem(ProblemKind::Unrouted, 1, 3))
+        let (a, b) = ((1, ProblemKind::Unrouted), (2, ProblemKind::Unrouted));
+        let seen: Vec<usize> = (0..4).map(|_| app.cycle_problem(a, 1, 3)).collect();
+        assert_eq!(seen, [0, 1, 2, 0]);
+        // Another part has its own position; backwards starts at the last.
+        assert_eq!(app.cycle_problem(b, -1, 5), 4);
+        assert_eq!(app.cycle_problem(a, 1, 3), 1);
+    }
+
+    /// A slab on a post with two pegs that start in mid-air.
+    fn table() -> Mesh {
+        let mut m = Mesh::default();
+        for (size, at) in [
+            ([6.0, 6.0, 20.0], [0.0, 0.0, 0.0]),
+            ([30.0, 30.0, 3.0], [0.0, 0.0, 19.0]),
+            ([3.0, 3.0, 9.0], [12.0, 12.0, 11.0]),
+            ([3.0, 3.0, 5.0], [-12.0, 12.0, 15.0]),
+        ] {
+            let t = glam::Affine3A::from_scale_rotation_translation(
+                size.into(),
+                Quat::IDENTITY,
+                at.into(),
+            );
+            let part = sslicer_core::cube(1.0).transformed(&sslicer_core::Transform(t));
+            sslicer_core::support::geom::append(&mut m, &part);
+        }
+        m
+    }
+
+    fn table_app(size: [f32; 2], step: Step) -> Harness<'static, App> {
+        let mut h = Harness::builder()
+            .with_size(size)
+            .build_ui_state(|ui, app: &mut App| app.show(ui), app());
+        let app = h.state_mut();
+        app.options.device = Device::Cpu;
+        app.printer.px = [1704, 864];
+        app.resin.layer_height = 0.1;
+        app.selected = app.edit(|p| Ok(p.add("table", table(), 0)));
+        app.step = step;
+        h.run_steps(3);
+        h
+    }
+
+    #[test]
+    fn main_buttons_stay_on_screen() {
+        for size in [[1280.0, 800.0], [900.0, 560.0]] {
+            let mut h = table_app(size, Step::Import);
+            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size.into());
+            let seen = |h: &Harness<'_, App>, label: &str| {
+                let r = h.get_by_label(label).rect(); // Panics on a double.
+                assert!(window.contains_rect(r), "{size:?} {label}: {r}");
+                // Not squeezed beside another button either.
+                assert!(r.width() > r.height(), "{size:?} {label}: {r}");
+            };
+            seen(&h, "Choose files");
+            seen(&h, "Next: Prepare");
+            click(&mut h, "Next: Prepare");
+            seen(&h, "Next: Support");
+            click(&mut h, "Next: Support");
+            h.get_by_label("Advanced").click();
+            h.run_steps(20);
+            seen(&h, "Generate supports");
+            seen(&h, "Next: Slice");
+            click(&mut h, "Generate supports");
+            seen(&h, "Generate again");
+            h.state_mut().toggle_inspect();
+            h.run_steps(3);
+            seen(&h, "View");
+            seen(&h, "Up");
+            h.state_mut().toggle_inspect();
+            // One contact in the air.
+            h.state_mut().edit_anchors(|s| {
+                s.add(Vec3::new(60.0, 0.0, 20.0));
+            });
+            h.run_steps(2);
+            seen(&h, "Apply edits");
+            seen(&h, "Discard edits");
+            seen(&h, "Next: Slice");
+            click(&mut h, "Apply edits");
+            seen(&h, "1 problem");
+            seen(&h, "Next: Slice");
+            click(&mut h, "Next: Slice");
+            seen(&h, "1 problem");
+            seen(&h, "Slice this plate");
+            click(&mut h, "Slice this plate");
+            seen(&h, "Slice again");
+            seen(&h, "Next: Export");
+            let view = h.get_by_label("3D view of the plate").rect();
+            assert!(view.width() >= 240.0, "{size:?}: {view}");
+            click(&mut h, "Next: Export");
+            seen(&h, "1 problem");
+            seen(&h, "Save print file");
+            let view = h.get_by_label("3D view of the plate").rect();
+            assert!(view.width() >= 240.0, "{size:?}: {view}");
+        }
+    }
+
+    #[test]
+    fn problems_are_stepped_through_without_holding_the_view() {
+        let mut h = table_app([1280.0, 1200.0], Step::Support);
+        click(&mut h, "Generate supports");
+        let mut bad = Vec::new();
+        h.state_mut().edit_anchors(|s| {
+            bad = [50.0, 55.0, 60.0]
+                .map(|x| s.add(Vec3::new(x, 0.0, 20.0)))
+                .into();
+        });
+        h.run_steps(2);
+        click(&mut h, "Apply edits");
+        // Nothing moves or gets selected before a click.
+        assert!(h.state().anchors.is_empty());
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            h.get_by_label("Next").click();
+            h.run_steps(2);
+            seen.extend(h.state().anchors.iter().copied());
+        }
+        assert_eq!(seen, [bad[0], bad[1], bad[2], bad[0]]);
+        h.get_by_label("1 of 3");
+        // The view can be turned away again.
+        h.state_mut().set_view(1);
+        let eye = h.state().camera.eye();
+        h.run_steps(3);
+        assert_eq!(h.state().camera.eye(), eye);
+    }
+
+    #[test]
+    fn layer_slider_ticks_and_steps() {
+        let mut h = table_app([1280.0, 800.0], Step::Slice);
+        click(&mut h, "Slice this plate");
+        let layers: Vec<usize> = (h.state().sliced.as_ref().unwrap().islands.iter())
+            .map(|(_, i)| i.layer as usize)
             .collect();
-        assert_eq!(seen, [1, 2, 0, 1]);
-        assert_eq!(app.cycle_problem(ProblemKind::Unrouted, -1, 3), 0);
-        // A changed count keeps the position inside.
-        app.problem_pos.insert(ProblemKind::Islands, 5);
-        app.clamp_problem(ProblemKind::Islands, 2);
-        assert_eq!(app.problem_pos[&ProblemKind::Islands], 1);
+        assert_eq!(layers, [110, 150]);
+        let slider = h.get_by_role(egui::accesskit::Role::Slider).rect();
+        assert!(slider.height() >= 500.0, "{slider}");
+        for layer in [150, 110] {
+            click(&mut h, &format!("Problem at layer {}", layer + 1));
+            assert_eq!(h.state().layer, layer);
+        }
+        click(&mut h, "+");
+        assert_eq!(h.state().layer, 111);
+        click(&mut h, "-");
+        click(&mut h, "-");
+        assert_eq!(h.state().layer, 109);
+        h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowUp);
+        h.run_steps(2);
+        assert_eq!(h.state().layer, 114);
+        let last = h.state().sliced.as_ref().unwrap().len() - 1;
+        h.state_mut().layer = last - 2;
+        h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowUp);
+        h.run_steps(2);
+        assert_eq!(h.state().layer, last);
+        // Pressing near the top of the slider goes near the last layer.
+        h.state_mut().layer = 0;
+        h.run_steps(2);
+        let at = slider.center_top() + egui::vec2(0.0, slider.height() * 0.1);
+        press(&mut h, at, egui::PointerButton::Primary);
+        let share = h.state().layer as f32 / last as f32;
+        assert!((share - 0.9).abs() < 0.03, "{share}");
+    }
+
+    fn press(h: &mut Harness<'_, App>, pos: egui::Pos2, button: egui::PointerButton) {
+        h.event(egui::Event::PointerMoved(pos));
+        h.run_steps(1);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+            h.run_steps(1);
+        }
+        h.run_steps(2);
+    }
+
+    #[test]
+    fn laying_flat_and_view_keys() {
+        let mut h = Harness::builder()
+            .with_size([1280.0, 800.0])
+            .build_ui_state(|ui, app: &mut App| app.show(ui), app());
+        let app = h.state_mut();
+        let id = app
+            .edit(|p| Ok(p.add("cube", sslicer_core::cube(20.0), 0)))
+            .unwrap();
+        app.step = Step::Prepare;
+        app.edit(|p| p.rotate(id, Quat::from_rotation_x(30f32.to_radians())));
+        let tilted = h.state().info[0].bounds;
+        assert!(tilted.size().z > 25.0);
+        h.run_steps(2);
+        h.key_press(Key::Num3); // Front: the tilted front side faces the viewer.
+        h.key_press(Key::L);
+        h.run_steps(2);
+        assert!(h.state().tool == Tool::LayFlat);
+        let view = h.get_by_label("3D view of the plate").rect();
+        let c = tilted.center();
+        let at = h.state().camera.project(view, c + Vec3::new(3.0, 0.0, 2.0));
+        press(&mut h, at.unwrap(), egui::PointerButton::Primary);
+        let b = h.state().info[0].bounds;
+        assert!(
+            (b.size().z - 20.0).abs() < 0.01 && b.min.z.abs() < 0.01,
+            "{b:?}"
+        );
+        assert!(h.state().tool == Tool::Move);
+        click(&mut h, "Undo");
+        assert_eq!(h.state().info[0].bounds.size(), tilted.size());
+
+        // Digits typed in a field are not views.
+        let eye = h.state().camera.eye();
+        let field = h.get_all_by_role(egui::accesskit::Role::SpinButton);
+        field.last().unwrap().focus();
+        h.run_steps(2);
+        h.key_press(Key::Num1);
+        h.run_steps(2);
+        assert_eq!(h.state().camera.eye(), eye);
+
+        // The tool ends with the step.
+        h.state_mut().tool = Tool::LayFlat;
+        let ctx = h.ctx.clone();
+        h.state_mut().go_to(&ctx, Step::Support);
+        assert!(h.state().tool == Tool::Move);
+    }
+
+    #[test]
+    fn contacts_by_right_click_and_keys() {
+        let mut h = table_app([1280.0, 800.0], Step::Support);
+        click(&mut h, "Generate supports");
+        h.key_press(Key::Num2); // From below, where the contacts are.
+        h.run_steps(2);
+        let count = |h: &Harness<'_, App>| h.state().anchor_set().unwrap().anchors.len();
+        let all = count(&h);
+        let view = h.get_by_label("3D view of the plate").rect();
+        let app = h.state();
+        let at = (app.anchor_set().unwrap().anchors.iter())
+            .filter_map(|a| app.camera.project(view, a.pos))
+            .find(|p| view.shrink(30.0).contains(*p))
+            .unwrap();
+        // A right drag turns the view only.
+        let (eye, right) = (app.camera.eye(), egui::PointerButton::Secondary);
+        let button = |h: &mut Harness<'_, App>, pos, pressed| {
+            h.event(egui::Event::PointerButton {
+                pos,
+                button: right,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+            h.run_steps(1);
+        };
+        h.event(egui::Event::PointerMoved(at));
+        button(&mut h, at, true);
+        h.event(egui::Event::PointerMoved(at + egui::vec2(40.0, 10.0)));
+        h.run_steps(1);
+        button(&mut h, at + egui::vec2(40.0, 10.0), false);
+        assert!(h.state().camera.eye() != eye);
+        assert!(h.state().draft.is_none());
+
+        h.key_press(Key::Num0);
+        h.key_press(Key::Num2);
+        h.run_steps(2);
+        press(&mut h, view.left_top() + egui::vec2(9.0, 9.0), right);
+        assert!(h.state().draft.is_none(), "nothing there");
+        press(&mut h, at, right);
+        assert_eq!(count(&h), all - 1);
+        assert!(h.state().draft.is_some());
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run_steps(2);
+        assert_eq!(count(&h), all);
+        // Undo with nothing left closes the draft.
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run_steps(2);
+        assert!(h.state().draft.is_none());
+
+        // Esc clears the selection first, then the notice.
+        h.state_mut().notice = Some(Notice::Info("x".into()));
+        h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        h.run_steps(2);
+        assert_eq!(h.state().anchors.len(), all);
+        h.key_press(Key::Escape);
+        h.run_steps(2);
+        assert!(h.state().anchors.is_empty() && h.state().notice.is_some());
+        h.key_press(Key::Escape);
+        h.run_steps(2);
+        assert!(h.state().notice.is_none());
+
+        h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        h.key_press(Key::Delete);
+        h.run_steps(2);
+        assert_eq!(count(&h), 0);
+        h.key_press(Key::Enter);
+        wait(&mut h);
+        assert!(h.state().draft.is_none());
+        assert_eq!(count(&h), 0);
+    }
+
+    #[test]
+    fn support_settings_are_grouped_and_marked() {
+        let mut h = table_app([1280.0, 2400.0], Step::Support);
+        h.get_by_label("Advanced").click();
+        h.run_steps(20);
+        for group in [
+            "Contact tip",
+            "Bars",
+            "Lattice",
+            "Foot and raft",
+            "Strength and detection",
+        ] {
+            // "Bars" and "Lattice" are also modes, higher up.
+            h.get_all_by_label(group).last().unwrap().click();
+            h.run_steps(20);
+        }
+        let spins =
+            |h: &Harness<'_, App>| h.get_all_by_role(egui::accesskit::Role::SpinButton).count();
+        assert_eq!(spins(&h), 30); // And the bracing list and one checkbox.
+        h.get_by_label("Lattice cell");
+        h.state_mut().params.tip_diameter_mm += 0.1;
+        h.run_steps(3);
+        h.get_by_label("Contact tip (1 changed)");
+        assert_eq!(h.get_all_by_label_contains("changed)").count(), 1);
+        click(&mut h, "Reset");
+        let default = SupportParams::preset(h.state().preset).with_film(h.state().printer.film);
+        assert!(h.state().params == default);
+        h.state_mut().params.tip_diameter_mm += 0.1;
+        h.run_steps(2);
+        click(&mut h, "Heavy");
+        assert!(h.query_by_label_contains("changed)").is_none());
+        click(&mut h, "Tree");
+        h.run_steps(20);
+        assert_eq!(spins(&h), 25);
+        assert!(h.query_by_label("Lattice cell").is_none());
     }
 
     /// Types into a number field of the profile window.

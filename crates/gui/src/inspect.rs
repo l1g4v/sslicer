@@ -209,17 +209,12 @@ impl App {
                         if ui.button("Down").on_hover_text("One layer down").clicked() {
                             self.step_inspect(-1);
                         }
-                        let mut shown = levels.layer(z) + 1;
-                        ui.spacing_mut().slider_width = (ui.available_width() - 210.0).max(60.0);
-                        let slider =
-                            ui.add(Slider::new(&mut shown, 1..=levels.count).show_value(false));
                         if ui.button("Up").on_hover_text("One layer up").clicked() {
                             self.step_inspect(1);
                         }
-                        let l = ui.label(format!("Layer {shown} of {}", levels.count));
-                        if slider.labelled_by(l.id).changed() {
-                            self.inspect_at(levels.top_of(shown - 1));
-                        }
+                        // The slider for this stands beside the cross-section.
+                        let shown = levels.layer(z) + 1;
+                        ui.label(format!("Layer {shown} of {}", levels.count));
                     }
                 }
                 // Preset views, on the right.
@@ -273,6 +268,7 @@ impl App {
         let height = ui.available_height();
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let mut shown = levels.layer(z) + 1;
+            ui.spacing_mut().slider_width = height;
             let slider = ui.add_sized(
                 egui::vec2(40.0, height),
                 Slider::new(&mut shown, 1..=levels.count)

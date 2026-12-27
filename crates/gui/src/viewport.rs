@@ -413,22 +413,17 @@ impl App {
             self.click_hole(rect, at);
             return;
         }
-        if self.tool == Tool::LayFlat && self.step == Step::Prepare {
-            if let Some((id, _, Some(tri))) = self.pick(rect, at) {
-                let normal = self
-                    .project
-                    .on_plate(self.plate)
-                    .find(|item| item.id == id)
-                    .and_then(|item| {
-                        let mesh = &item.mesh;
-                        mesh.triangles
-                            .get(tri)
-                            .map(|t| geom::normal(&t.map(|v| mesh.vertices[v as usize])))
-                    });
-                if let Some(normal) = normal.filter(|n| *n != Vec3::ZERO) {
-                    self.lay_flat(id, normal);
-                    return;
-                }
+        if self.tool == Tool::LayFlat
+            && self.step == Step::Prepare
+            && let Some((id, _, Some(tri))) = self.pick(rect, at)
+            && let Ok(item) = self.project.get(id)
+        {
+            let corners = item.mesh.triangles[tri].map(|v| item.mesh.vertices[v as usize]);
+            let normal = geom::normal(&corners);
+            if normal != Vec3::ZERO {
+                self.selected = Some(id);
+                self.lay_flat(id, normal);
+                return;
             }
         }
         let hit = self.pick(rect, at);
@@ -768,13 +763,10 @@ impl App {
             }
             _ => "Right drag: turn view   Middle drag: pan   Wheel: zoom   F: focus part",
         };
-        painter.text(
-            rect.left_bottom() + egui::vec2(12.0, -10.0),
-            egui::Align2::LEFT_BOTTOM,
-            hint,
-            egui::FontId::proportional(13.0),
-            Color32::from_gray(170),
-        );
+        let (font, color) = (egui::FontId::proportional(13.0), Color32::from_gray(170));
+        let text = painter.layout(hint.into(), font, color, rect.width() - 24.0);
+        let at = rect.left_bottom() + egui::vec2(12.0, -10.0 - text.size().y);
+        painter.galley(at, text, color);
     }
 }
 

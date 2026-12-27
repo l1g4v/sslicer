@@ -1,5 +1,6 @@
 //! Bars, the step panel and the layer preview.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -28,17 +29,17 @@ pub(crate) enum Go {
     Spot(Vec3),
     Layer(usize),
     Cup(usize, Vec3),
-    /// A contact anchor: focus it and select it while it exists.
-    Anchor(u32, Vec3),
+    /// A part's contact: focus it and select it while it exists.
+    Anchor(u32, u32, Vec3),
 }
 
 /// One row of the problem list.
 pub(crate) struct Problem {
     /// Plain-language description.
     pub(crate) text: String,
-    /// Kind with several positions to step through; `None` shows one
-    /// "Show" button or none.
-    pub(crate) kind: Option<ProblemKind>,
+    /// Part and kind with several positions to step through; `None` shows
+    /// one "Show" button or none.
+    pub(crate) kind: Option<(u32, ProblemKind)>,
     /// Positions to step through, in order.
     pub(crate) spots: Vec<Go>,
 }
@@ -104,6 +105,7 @@ fn help_number(
 
 /// [`help_number`] with a mark: the label turns accent-coloured and a small
 /// Reset appears when the value differs from `default`.
+#[allow(clippy::too_many_arguments)]
 fn marked_number(
     ui: &mut Ui,
     label: &str,
@@ -452,7 +454,9 @@ impl App {
                     }
                 });
             }
-            ui.horizontal_wrapped(|ui| {
+            // As the panel above: no new work while a job runs.
+            let idle = self.job.is_none();
+            let row = |ui: &mut Ui| {
                 match self.step {
                     Step::Import => {
                         if primary(ui, true, "Choose files").clicked() {
@@ -517,7 +521,8 @@ impl App {
                 if let Some((step, ready)) = next {
                     self.next_button(ui, ctx, step, ready);
                 }
-            });
+            };
+            ui.add_enabled_ui(idle, row);
             ui.add_space(4.0);
         });
     }
@@ -1406,6 +1411,7 @@ impl App {
             + usize::from(p.reinforce_height_mm != d.reinforce_height_mm)
             + usize::from(p.z_lift_mm != d.z_lift_mm);
         egui::CollapsingHeader::new(group_heading("Placement", n))
+            .id_salt("Placement")
             .default_open(true)
             .show(ui, |ui| {
                 Grid::new("support-placement")
@@ -1480,70 +1486,72 @@ impl App {
             + usize::from(p.tip_length_mm != d.tip_length_mm)
             + usize::from(p.tip_base_diameter_mm != d.tip_base_diameter_mm)
             + usize::from(p.head_max_tilt_deg != d.head_max_tilt_deg);
-        egui::CollapsingHeader::new(group_heading("Contact tip", n)).show(ui, |ui| {
-            Grid::new("support-tip").num_columns(2).show(ui, |ui| {
-                marked_number(
-                    ui,
-                    "Contact width",
-                    "Tip diameter at the part",
-                    &mut p.tip_diameter_mm,
-                    0.1,
-                    2.0,
-                    " mm",
-                    d.tip_diameter_mm,
-                );
-                marked_number(
-                    ui,
-                    "Contact depth",
-                    "How far the tip sinks into the part",
-                    &mut p.tip_depth_mm,
-                    0.0,
-                    1.0,
-                    " mm",
-                    d.tip_depth_mm,
-                );
-                marked_number(
-                    ui,
-                    "Contact ball",
-                    "Ball at the contact; 0 = none",
-                    &mut p.ball_diameter_mm,
-                    0.0,
-                    3.0,
-                    " mm",
-                    d.ball_diameter_mm,
-                );
-                marked_number(
-                    ui,
-                    "Tip length",
-                    "Length of the tapered tip",
-                    &mut p.tip_length_mm,
-                    0.5,
-                    10.0,
-                    " mm",
-                    d.tip_length_mm,
-                );
-                marked_number(
-                    ui,
-                    "Tip base width",
-                    "Tip diameter where it meets the bar",
-                    &mut p.tip_base_diameter_mm,
-                    0.2,
-                    5.0,
-                    " mm",
-                    d.tip_base_diameter_mm,
-                );
-                marked_number(
-                    ui,
-                    "Head tilt",
-                    "How far a contact may lean from straight down",
-                    &mut p.head_max_tilt_deg,
-                    0.0,
-                    90.0,
-                    "°",
-                    d.head_max_tilt_deg,
-                );
+        egui::CollapsingHeader::new(group_heading("Contact tip", n))
+            .id_salt("Contact tip")
+            .show(ui, |ui| {
+                Grid::new("support-tip").num_columns(2).show(ui, |ui| {
+                    marked_number(
+                        ui,
+                        "Contact width",
+                        "Tip diameter at the part",
+                        &mut p.tip_diameter_mm,
+                        0.1,
+                        2.0,
+                        " mm",
+                        d.tip_diameter_mm,
+                    );
+                    marked_number(
+                        ui,
+                        "Contact depth",
+                        "How far the tip sinks into the part",
+                        &mut p.tip_depth_mm,
+                        0.0,
+                        1.0,
+                        " mm",
+                        d.tip_depth_mm,
+                    );
+                    marked_number(
+                        ui,
+                        "Contact ball",
+                        "Ball at the contact; 0 = none",
+                        &mut p.ball_diameter_mm,
+                        0.0,
+                        3.0,
+                        " mm",
+                        d.ball_diameter_mm,
+                    );
+                    marked_number(
+                        ui,
+                        "Tip length",
+                        "Length of the tapered tip",
+                        &mut p.tip_length_mm,
+                        0.5,
+                        10.0,
+                        " mm",
+                        d.tip_length_mm,
+                    );
+                    marked_number(
+                        ui,
+                        "Tip base width",
+                        "Tip diameter where it meets the bar",
+                        &mut p.tip_base_diameter_mm,
+                        0.2,
+                        5.0,
+                        " mm",
+                        d.tip_base_diameter_mm,
+                    );
+                    marked_number(
+                        ui,
+                        "Head tilt",
+                        "How far a contact may lean from straight down",
+                        &mut p.head_max_tilt_deg,
+                        0.0,
+                        90.0,
+                        "°",
+                        d.head_max_tilt_deg,
+                    );
+                });
             });
-        });
 
         let n = usize::from(p.strut_diameter_mm != d.strut_diameter_mm)
             + usize::from(p.strut_sides != d.strut_sides)
@@ -1551,97 +1559,99 @@ impl App {
             + usize::from(p.merge_distance_mm != d.merge_distance_mm)
             + usize::from(p.clearance_mm != d.clearance_mm)
             + usize::from(p.allow_part_landing != d.allow_part_landing);
-        egui::CollapsingHeader::new(group_heading("Bars", n)).show(ui, |ui| {
-            Grid::new("support-bars").num_columns(2).show(ui, |ui| {
-                marked_number(
-                    ui,
-                    "Bar width",
-                    "Pillar diameter",
-                    &mut p.strut_diameter_mm,
-                    0.3,
-                    6.0,
-                    " mm",
-                    d.strut_diameter_mm,
-                );
-                marked_count(
-                    ui,
-                    "Bar sides",
-                    "Facets around each bar",
-                    &mut p.strut_sides,
-                    3,
-                    64,
-                    d.strut_sides,
-                );
-                let changed = p.cross != d.cross;
-                let l = ui
-                    .label(RichText::new("Bar bracing").color(mark_color(ui, changed)))
-                    .on_hover_text("How nearby contacts are braced together");
-                ui.horizontal(|ui| {
-                    ComboBox::from_id_salt("cross")
-                        .selected_text(match p.cross {
-                            Cross::Mst => "Shortest links",
-                            Cross::Min2 => "Two nearest",
-                            Cross::Border => "Outer ring",
-                            Cross::Off => "None",
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut p.cross, Cross::Mst, "Shortest links");
-                            ui.selectable_value(&mut p.cross, Cross::Min2, "Two nearest");
-                            ui.selectable_value(&mut p.cross, Cross::Border, "Outer ring");
-                            ui.selectable_value(&mut p.cross, Cross::Off, "None");
-                        })
-                        .response
-                        .labelled_by(l.id);
-                    if changed
-                        && ui
-                            .small_button("Reset")
-                            .on_hover_text("Back to the preset bracing")
-                            .clicked()
-                    {
-                        p.cross = d.cross;
-                    }
+        egui::CollapsingHeader::new(group_heading("Bars", n))
+            .id_salt("Bars")
+            .show(ui, |ui| {
+                Grid::new("support-bars").num_columns(2).show(ui, |ui| {
+                    marked_number(
+                        ui,
+                        "Bar width",
+                        "Pillar diameter",
+                        &mut p.strut_diameter_mm,
+                        0.3,
+                        6.0,
+                        " mm",
+                        d.strut_diameter_mm,
+                    );
+                    marked_count(
+                        ui,
+                        "Bar sides",
+                        "Facets around each bar",
+                        &mut p.strut_sides,
+                        3,
+                        64,
+                        d.strut_sides,
+                    );
+                    let changed = p.cross != d.cross;
+                    let l = ui
+                        .label(RichText::new("Bar bracing").color(mark_color(ui, changed)))
+                        .on_hover_text("How nearby contacts are braced together");
+                    ui.horizontal(|ui| {
+                        ComboBox::from_id_salt("cross")
+                            .selected_text(match p.cross {
+                                Cross::Mst => "Shortest links",
+                                Cross::Min2 => "Two nearest",
+                                Cross::Border => "Outer ring",
+                                Cross::Off => "None",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut p.cross, Cross::Mst, "Shortest links");
+                                ui.selectable_value(&mut p.cross, Cross::Min2, "Two nearest");
+                                ui.selectable_value(&mut p.cross, Cross::Border, "Outer ring");
+                                ui.selectable_value(&mut p.cross, Cross::Off, "None");
+                            })
+                            .response
+                            .labelled_by(l.id);
+                        if changed
+                            && ui
+                                .small_button("Reset")
+                                .on_hover_text("Back to the preset bracing")
+                                .clicked()
+                        {
+                            p.cross = d.cross;
+                        }
+                    });
+                    ui.end_row();
+                    marked_number(
+                        ui,
+                        "Merge distance",
+                        "Bars this close (horizontally) may join or be braced",
+                        &mut p.merge_distance_mm,
+                        1.0,
+                        100.0,
+                        " mm",
+                        d.merge_distance_mm,
+                    );
+                    marked_number(
+                        ui,
+                        "Clearance",
+                        "Room kept between bars and the part",
+                        &mut p.clearance_mm,
+                        0.1,
+                        5.0,
+                        " mm",
+                        d.clearance_mm,
+                    );
+                    let changed = p.allow_part_landing != d.allow_part_landing;
+                    let l = ui
+                        .label(RichText::new("Supports on the part").color(mark_color(ui, changed)))
+                        .on_hover_text("Let supports stand on the part when needed");
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut p.allow_part_landing, "")
+                            .on_hover_text("Let supports stand on the part when needed")
+                            .labelled_by(l.id);
+                        if changed
+                            && ui
+                                .small_button("Reset")
+                                .on_hover_text("Back to the preset")
+                                .clicked()
+                        {
+                            p.allow_part_landing = d.allow_part_landing;
+                        }
+                    });
+                    ui.end_row();
                 });
-                ui.end_row();
-                marked_number(
-                    ui,
-                    "Merge distance",
-                    "Bars this close (horizontally) may join or be braced",
-                    &mut p.merge_distance_mm,
-                    1.0,
-                    100.0,
-                    " mm",
-                    d.merge_distance_mm,
-                );
-                marked_number(
-                    ui,
-                    "Clearance",
-                    "Room kept between bars and the part",
-                    &mut p.clearance_mm,
-                    0.1,
-                    5.0,
-                    " mm",
-                    d.clearance_mm,
-                );
-                let changed = p.allow_part_landing != d.allow_part_landing;
-                let l = ui
-                    .label(RichText::new("Supports on the part").color(mark_color(ui, changed)))
-                    .on_hover_text("Let supports stand on the part when needed");
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut p.allow_part_landing, "")
-                        .on_hover_text("Let supports stand on the part when needed")
-                        .labelled_by(l.id);
-                    if changed
-                        && ui
-                            .small_button("Reset")
-                            .on_hover_text("Back to the preset")
-                            .clicked()
-                    {
-                        p.allow_part_landing = d.allow_part_landing;
-                    }
-                });
-                ui.end_row();
             });
-        });
 
         if lattice {
             let n = usize::from(p.diamond_width_mm != d.diamond_width_mm)
@@ -1649,58 +1659,60 @@ impl App {
                 + usize::from(p.branch_max_mm != d.branch_max_mm)
                 + usize::from(p.height_width_ratio != d.height_width_ratio)
                 + usize::from(p.max_extend != d.max_extend);
-            egui::CollapsingHeader::new(group_heading("Lattice", n)).show(ui, |ui| {
-                Grid::new("support-lattice").num_columns(2).show(ui, |ui| {
-                    marked_number(
-                        ui,
-                        "Lattice cell",
-                        "Width of one lattice diamond",
-                        &mut p.diamond_width_mm,
-                        4.0,
-                        40.0,
-                        " mm",
-                        d.diamond_width_mm,
-                    );
-                    marked_number(
-                        ui,
-                        "Lattice angle",
-                        "Slope of the lattice diagonals",
-                        &mut p.diamond_angle_deg,
-                        30.0,
-                        80.0,
-                        "°",
-                        d.diamond_angle_deg,
-                    );
-                    marked_number(
-                        ui,
-                        "Lattice reach",
-                        "Longest branch from a lattice node to a contact",
-                        &mut p.branch_max_mm,
-                        1.0,
-                        100.0,
-                        " mm",
-                        d.branch_max_mm,
-                    );
-                    marked_count(
-                        ui,
-                        "Lattice widening",
-                        "Cells of height per extra ring at the foot",
-                        &mut p.height_width_ratio,
-                        1,
-                        100,
-                        d.height_width_ratio,
-                    );
-                    marked_count(
-                        ui,
-                        "Widening rings",
-                        "Most extra rings; only tall lattices grow them",
-                        &mut p.max_extend,
-                        0,
-                        20,
-                        d.max_extend,
-                    );
+            egui::CollapsingHeader::new(group_heading("Lattice", n))
+                .id_salt("Lattice")
+                .show(ui, |ui| {
+                    Grid::new("support-lattice").num_columns(2).show(ui, |ui| {
+                        marked_number(
+                            ui,
+                            "Lattice cell",
+                            "Width of one lattice diamond",
+                            &mut p.diamond_width_mm,
+                            4.0,
+                            40.0,
+                            " mm",
+                            d.diamond_width_mm,
+                        );
+                        marked_number(
+                            ui,
+                            "Lattice angle",
+                            "Slope of the lattice diagonals",
+                            &mut p.diamond_angle_deg,
+                            30.0,
+                            80.0,
+                            "°",
+                            d.diamond_angle_deg,
+                        );
+                        marked_number(
+                            ui,
+                            "Lattice reach",
+                            "Longest branch from a lattice node to a contact",
+                            &mut p.branch_max_mm,
+                            1.0,
+                            100.0,
+                            " mm",
+                            d.branch_max_mm,
+                        );
+                        marked_count(
+                            ui,
+                            "Lattice widening",
+                            "Cells of height per extra ring at the foot",
+                            &mut p.height_width_ratio,
+                            1,
+                            100,
+                            d.height_width_ratio,
+                        );
+                        marked_count(
+                            ui,
+                            "Widening rings",
+                            "Most extra rings; only tall lattices grow them",
+                            &mut p.max_extend,
+                            0,
+                            20,
+                            d.max_extend,
+                        );
+                    });
                 });
-            });
         }
 
         let n = usize::from(p.foot_radius_mm != d.foot_radius_mm)
@@ -1708,109 +1720,113 @@ impl App {
             + usize::from(p.base_height_mm != d.base_height_mm)
             + usize::from(p.base_offset_mm != d.base_offset_mm)
             + usize::from(p.base_slot_angle_deg != d.base_slot_angle_deg);
-        egui::CollapsingHeader::new(group_heading("Foot and raft", n)).show(ui, |ui| {
-            Grid::new("support-foot").num_columns(2).show(ui, |ui| {
-                marked_number(
-                    ui,
-                    "Foot radius",
-                    "Base size of each pillar",
-                    &mut p.foot_radius_mm,
-                    0.2,
-                    10.0,
-                    " mm",
-                    d.foot_radius_mm,
-                );
-                marked_number(
-                    ui,
-                    "Foot height",
-                    "Height of the cone where each bar meets the raft",
-                    &mut p.foot_height_mm,
-                    0.0,
-                    20.0,
-                    " mm",
-                    d.foot_height_mm,
-                );
-                marked_number(
-                    ui,
-                    "Raft height",
-                    "Thickness of the base plate under the supports; 0 = no raft",
-                    &mut p.base_height_mm,
-                    0.0,
-                    5.0,
-                    " mm",
-                    d.base_height_mm,
-                );
-                marked_number(
-                    ui,
-                    "Raft margin",
-                    "How far the raft reaches past the feet",
-                    &mut p.base_offset_mm,
-                    0.0,
-                    20.0,
-                    " mm",
-                    d.base_offset_mm,
-                );
-                marked_number(
-                    ui,
-                    "Raft edge angle",
-                    "Slope of the raft rim; lower makes prying it off easier",
-                    &mut p.base_slot_angle_deg,
-                    5.0,
-                    90.0,
-                    "°",
-                    d.base_slot_angle_deg,
-                );
+        egui::CollapsingHeader::new(group_heading("Foot and raft", n))
+            .id_salt("Foot and raft")
+            .show(ui, |ui| {
+                Grid::new("support-foot").num_columns(2).show(ui, |ui| {
+                    marked_number(
+                        ui,
+                        "Foot radius",
+                        "Base size of each pillar",
+                        &mut p.foot_radius_mm,
+                        0.2,
+                        10.0,
+                        " mm",
+                        d.foot_radius_mm,
+                    );
+                    marked_number(
+                        ui,
+                        "Foot height",
+                        "Height of the cone where each bar meets the raft",
+                        &mut p.foot_height_mm,
+                        0.0,
+                        20.0,
+                        " mm",
+                        d.foot_height_mm,
+                    );
+                    marked_number(
+                        ui,
+                        "Raft height",
+                        "Thickness of the base plate under the supports; 0 = no raft",
+                        &mut p.base_height_mm,
+                        0.0,
+                        5.0,
+                        " mm",
+                        d.base_height_mm,
+                    );
+                    marked_number(
+                        ui,
+                        "Raft margin",
+                        "How far the raft reaches past the feet",
+                        &mut p.base_offset_mm,
+                        0.0,
+                        20.0,
+                        " mm",
+                        d.base_offset_mm,
+                    );
+                    marked_number(
+                        ui,
+                        "Raft edge angle",
+                        "Slope of the raft rim; lower makes prying it off easier",
+                        &mut p.base_slot_angle_deg,
+                        5.0,
+                        90.0,
+                        "°",
+                        d.base_slot_angle_deg,
+                    );
+                });
             });
-        });
 
         let n = usize::from(p.sigma_film_kpa != d.sigma_film_kpa)
             + usize::from(p.tau_tip_mpa != d.tau_tip_mpa)
             + usize::from(p.safety_factor != d.safety_factor)
             + usize::from(p.cell_mm != d.cell_mm);
-        egui::CollapsingHeader::new(group_heading("Strength and detection", n)).show(ui, |ui| {
-            Grid::new("support-strength").num_columns(2).show(ui, |ui| {
-                marked_number(
-                    ui,
-                    "Film peel stress",
-                    "Higher adds more contacts under large areas",
-                    &mut p.sigma_film_kpa,
-                    0.0,
-                    1000.0,
-                    " kPa",
-                    d.sigma_film_kpa,
-                );
-                marked_number(
-                    ui,
-                    "Tip strength",
-                    "Stress one contact holds; lower adds more contacts",
-                    &mut p.tau_tip_mpa,
-                    0.1,
-                    100.0,
-                    " MPa",
-                    d.tau_tip_mpa,
-                );
-                marked_number(
-                    ui,
-                    "Safety factor",
-                    "Multiplies the expected peel force",
-                    &mut p.safety_factor,
-                    0.1,
-                    10.0,
-                    "",
-                    d.safety_factor,
-                );
-                marked_number(
-                    ui,
-                    "Detection cell",
-                    "Pixel size used to find floating regions; smaller is slower",
-                    &mut p.cell_mm,
-                    0.02,
-                    1.0,
-                    " mm",
-                    d.cell_mm,
-                );
+        egui::CollapsingHeader::new(group_heading("Strength and detection", n))
+            .id_salt("Strength and detection")
+            .show(ui, |ui| {
+                Grid::new("support-strength").num_columns(2).show(ui, |ui| {
+                    marked_number(
+                        ui,
+                        "Film peel stress",
+                        "Higher adds more contacts under large areas",
+                        &mut p.sigma_film_kpa,
+                        0.0,
+                        1000.0,
+                        " kPa",
+                        d.sigma_film_kpa,
+                    );
+                    marked_number(
+                        ui,
+                        "Tip strength",
+                        "Stress one contact holds; lower adds more contacts",
+                        &mut p.tau_tip_mpa,
+                        0.1,
+                        100.0,
+                        " MPa",
+                        d.tau_tip_mpa,
+                    );
+                    marked_number(
+                        ui,
+                        "Safety factor",
+                        "Multiplies the expected peel force",
+                        &mut p.safety_factor,
+                        0.1,
+                        10.0,
+                        "",
+                        d.safety_factor,
+                    );
+                    marked_number(
+                        ui,
+                        "Detection cell",
+                        "Pixel size used to find floating regions; smaller is slower",
+                        &mut p.cell_mm,
+                        0.02,
+                        1.0,
+                        " mm",
+                        d.cell_mm,
+                    );
+                });
             });
-        });
 
         if ui.button("Reset to defaults").clicked() {
             *p = SupportParams::preset(self.preset).with_film(self.printer.film);
@@ -1986,7 +2002,7 @@ impl App {
                         let what = if n == 1 { one } else { many };
                         list.push(Problem {
                             text: format!("{name}: {n} {what}."),
-                            kind: Some(kind),
+                            kind: Some((item.id, kind)),
                             spots,
                         });
                     }
@@ -2010,7 +2026,9 @@ impl App {
                     r.unrouted.len(),
                     "contact could not reach the plate",
                     "contacts could not reach the plate",
-                    r.unrouted.iter().map(|u| Go::Anchor(u.id, u.pos)).collect(),
+                    (r.unrouted.iter())
+                        .map(|u| Go::Anchor(item.id, u.id, u.pos))
+                        .collect(),
                 );
                 add(
                     ProblemKind::Collisions,
@@ -2122,27 +2140,31 @@ impl App {
                 let Problem { text, kind, spots } = problem;
                 match (kind, spots.len()) {
                     (Some(kind), n) if n > 1 => {
-                        self.clamp_problem(kind, n);
+                        // Move only on a click: the camera is free otherwise.
+                        let mut step = 0;
                         ui.horizontal(|ui| {
                             if ui
                                 .button("Previous")
                                 .on_hover_text("The position before this one")
                                 .clicked()
                             {
-                                self.cycle_problem(kind, -1, n);
+                                step = -1;
                             }
-                            let i = self.problem_pos.get(&kind).copied().unwrap_or(0);
-                            ui.label(format!("{} of {n}", i + 1));
+                            // "-" until the first one has been visited.
+                            let at = self.problem_pos.get(&kind);
+                            let at = at.map_or("-".into(), |i| (i + 1).to_string());
+                            ui.label(format!("{at} of {n}"));
                             if ui
                                 .button("Next")
                                 .on_hover_text("The position after this one")
                                 .clicked()
                             {
-                                self.cycle_problem(kind, 1, n);
+                                step = 1;
                             }
                         });
-                        let i = self.problem_pos.get(&kind).copied().unwrap_or(0);
-                        go = spots.get(i).cloned();
+                        if step != 0 {
+                            go = spots.get(self.cycle_problem(kind, step, n)).cloned();
+                        }
                     }
                     _ => {
                         if let Some(spot) = spots.first()
@@ -2169,13 +2191,19 @@ impl App {
             }
             Some(Go::Layer(n)) => self.show_layer_problem(n),
             Some(Go::Cup(n, p)) => self.show_layer_at(n, p),
-            Some(Go::Anchor(id, p)) => {
+            Some(Go::Anchor(part, id, p)) => {
+                if self.draft.is_none() && self.selected != Some(part) {
+                    self.selected = Some(part);
+                    self.anchors.clear();
+                    self.orientations = None;
+                }
                 self.camera.focus(p, 12.0);
                 self.camera.pitch = -0.25;
                 // Select the contact while it still exists.
-                let exists = self
-                    .anchor_set()
-                    .is_some_and(|s| s.anchors.iter().any(|a| a.id == id));
+                let exists = self.selected == Some(part)
+                    && self
+                        .anchor_set()
+                        .is_some_and(|s| s.anchors.iter().any(|a| a.id == id));
                 if exists {
                     self.anchors = [id].into();
                 }
@@ -2216,9 +2244,9 @@ impl App {
             egui::Panel::right("layer")
                 .resizable(true)
                 .default_size(ui.available_width() * 0.55)
-                .min_size(320.0)
-                // Leave at least 240 px for the 3D view beside it.
-                .max_size((ui.available_width() - 240.0).max(320.0))
+                .min_size(300.0)
+                // Leave at least 240 px for the 3D view beside it, and the margins.
+                .max_size((ui.available_width() - 260.0).max(300.0))
                 .show(ui, |ui| self.layer_panel(ui));
         }
         self.view3d(ui);
@@ -2241,16 +2269,16 @@ impl App {
         ui.add_space(4.0);
         // Layer number and fine steps, above the slider.
         ui.horizontal_wrapped(|ui| {
-            ui.label("Layer");
-            let mut shown = self.layer + 1;
+            let l = ui.label("Layer");
             if ui.button("-").on_hover_text("Down").clicked() {
-                shown = shown.saturating_sub(1).max(1);
+                self.layer = self.layer.saturating_sub(1);
             }
+            let mut shown = self.layer + 1;
             let field = DragValue::new(&mut shown)
                 .range(1..=last + 1)
                 .speed(1)
                 .max_decimals(0);
-            if ui.add(field).changed() {
+            if ui.add(field).labelled_by(l.id).changed() {
                 self.layer = shown.saturating_sub(1);
             }
             if ui.button("+").on_hover_text("Up").clicked() {
@@ -2303,6 +2331,7 @@ impl App {
         let height = ui.available_height().max(120.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let mut shown = self.layer + 1;
+            ui.spacing_mut().slider_width = height;
             let slider = ui.add_sized(
                 egui::vec2(40.0, height),
                 Slider::new(&mut shown, 1..=last + 1)
@@ -2313,43 +2342,27 @@ impl App {
                 self.layer = shown.saturating_sub(1);
             }
             // Ticks: BAD for islands, WARN for cups; a click goes there.
-            let marks: Vec<(usize, bool)> = s
-                .islands
-                .iter()
-                .map(|pair| (pair.0 as usize, false))
-                .chain(s.cups.iter().map(|pair| (pair.0 as usize, true)))
+            // One per layer; an island hides a cup.
+            let marks: BTreeMap<usize, (Color32, Vec3)> = (s.cups.iter())
+                .map(|(_, c)| (c.layer as usize, (WARN, c.pos)))
+                .chain((s.islands.iter()).map(|(_, i)| (i.layer as usize, (BAD, i.pos))))
                 .collect();
             let rect = slider.rect;
-            for (layer, cup) in marks {
+            for (layer, (color, pos)) in marks {
                 let t = if last > 0 {
                     layer as f32 / last as f32
                 } else {
                     0.0
                 };
                 let at = egui::pos2(rect.left() + 8.0, rect.bottom() - t * rect.height());
-                ui.painter()
-                    .circle_filled(at, 3.0, if cup { WARN } else { BAD });
+                ui.painter().circle_filled(at, 3.0, color);
                 let hit =
                     egui::Rect::from_min_size(at - egui::vec2(7.0, 7.0), egui::vec2(14.0, 14.0));
-                if ui
-                    .interact(hit, ui.scope_id().with(("tick", layer)), Sense::click())
-                    .clicked()
-                {
-                    self.layer = layer;
-                    let pos = s
-                        .islands
-                        .iter()
-                        .find(|(_, i)| i.layer as usize == layer)
-                        .map(|(_, i)| i.pos)
-                        .or_else(|| {
-                            s.cups
-                                .iter()
-                                .find(|(_, c)| c.layer as usize == layer)
-                                .map(|(_, c)| c.pos)
-                        });
-                    if let Some(pos) = pos {
-                        self.show_layer_at(layer, pos);
-                    }
+                let name = format!("Problem at layer {}", layer + 1);
+                let tick = ui.interact(hit, ui.scope_id().with(("tick", layer)), Sense::click());
+                tick.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+                if tick.on_hover_text(&name).clicked() {
+                    self.show_layer_at(layer, pos);
                 }
             }
             let [vx, vy, _] = s.printer.volume_mm;
