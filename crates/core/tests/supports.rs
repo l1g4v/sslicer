@@ -323,3 +323,93 @@ fn presets_and_modes_validate() {
     };
     assert!(SupportSet::generate(&cube(5.0), bad).is_err());
 }
+
+/// Struts whose lower end hangs in mid-air. Every lower end must be on the
+/// raft, in the part, or on a member that goes lower still, which by induction
+/// is a path down.
+fn dangling(part: &Mesh, set: &SupportSet, sup: &Supports) -> Vec<Strut> {
+    let bvh = geom::Bvh::new(part);
+    let low = |s: &Strut| if s.a.z < s.b.z { s.a } else { s.b };
+    let on = |p: Vec3, s: &Strut| {
+        let d = s.b - s.a;
+        let t = (p - s.a).dot(d) / d.length_squared().max(1e-9);
+        (s.a + d * t.clamp(0.0, 1.0)).distance(p) < 0.05
+    };
+    let held = |s: &Strut| {
+        let end = low(s);
+        end.z <= set.params.base_height_mm + 1e-3
+            || s.lands && bvh.closest(end, 0.5).is_some()
+            || (sup.struts.iter()).any(|o| low(o).z < end.z - 1e-4 && on(end, o))
+    };
+    sup.struts.iter().filter(|s| !held(s)).copied().collect()
+}
+
+/// A slab high above a foot, which cuts holes in a lattice under the slab.
+fn shelves() -> Mesh {
+    join(&[
+        boxed(Vec3::new(-20.0, -3.0, 0.0), Vec3::new(20.0, 3.0, 3.0)),
+        boxed(Vec3::new(-20.0, -3.0, 0.0), Vec3::new(-17.0, 3.0, 20.5)),
+        boxed(Vec3::new(-20.0, -15.0, 20.0), Vec3::new(20.0, 15.0, 22.0)),
+    ])
+}
+
+#[test]
+fn no_strut_ends_in_mid_air() {
+    use glam::{Affine3A, Quat};
+    let turned = Affine3A::from_rotation_x(0.52);
+    let scaled = Affine3A::from_scale_rotation_translation(
+        Vec3::splat(1.3),
+        Quat::from_rotation_x(0.2),
+        Vec3::ZERO,
+    );
+    for preset in [Preset::Medium, Preset::Heavy] {
+        for (name, t) in [
+            ("as is", Affine3A::IDENTITY),
+            ("turned", turned),
+            ("scaled", scaled),
+        ] {
+            let mut project = sslicer_core::project::Project::default();
+            let id = project.add("shelves", shelves(), 0);
+            let params = SupportParams {
+                cell_mm: 0.2,
+                layer_height_mm: 0.1,
+                ..SupportParams::preset(preset)
+            };
+            // Supports made before and after the change must both be sound.
+            project.generate_supports(id, params.clone()).unwrap();
+            project.transform(id, sslicer_core::Transform(t)).unwrap();
+            project.generate_supports(id, params).unwrap();
+            project.move_by(id, 3.3, -1.7).unwrap();
+
+            let item = project.get(id).unwrap();
+            let s = item.supports.as_ref().unwrap();
+            assert!(s.lattice, "{preset:?} {name}: the case needs a lattice");
+            let built = s.set.build(&item.mesh);
+            let bad = dangling(&item.mesh, &s.set, &built);
+            assert!(bad.is_empty(), "{preset:?} {name}: {bad:?}");
+        }
+    }
+}
+
+#[test]
+fn contacts_off_the_part_are_dropped_and_reported() {
+    let part = lift(&flat(), 5.0);
+    let mut set = SupportSet::new(SupportParams::default());
+    let good = set.add(Vec3::new(1.0, 1.0, 5.0));
+    let near = set.add(Vec3::new(8.0, 8.0, 4.0));
+    let far = set.add(Vec3::new(60.0, 0.0, 20.0));
+    // A stored normal does not prove that the surface is still there.
+    let stale = set.add(Vec3::new(-60.0, 0.0, 20.0));
+    set.get_mut(stale).unwrap().normal = Vec3::NEG_Z;
+
+    let sup = set.build(&part);
+    let dropped: Vec<u32> = sup.unrouted.iter().map(|u| u.id).collect();
+    assert_eq!(dropped, [far, stale]);
+    assert!(!dropped.contains(&good) && !dropped.contains(&near));
+    assert!(sup.mesh.bounds().unwrap().max.x < 20.0);
+    assert_eq!(validate(&part, &set, &sup).unrouted.len(), 2);
+
+    // Lifting the part takes the contacts along.
+    set.shift_z(3.0);
+    assert_eq!(set.build(&lift(&part, 8.0)).unrouted.len(), 2);
+}

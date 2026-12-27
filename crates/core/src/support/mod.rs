@@ -237,6 +237,16 @@ impl SupportSet {
         true
     }
 
+    /// Moves everything up or down with the part, e.g. for a new lift.
+    pub fn shift_z(&mut self, dz: f32) {
+        self.anchors.iter_mut().for_each(|a| a.pos.z += dz);
+        self.tombstones.iter_mut().for_each(|p| p.z += dz);
+        for z in &mut self.zones {
+            z.min.z += dz;
+            z.max.z += dz;
+        }
+    }
+
     /// Ids of the anchors inside `region` (box select).
     pub fn select(&self, region: Region) -> Vec<u32> {
         self.anchors
@@ -446,25 +456,31 @@ impl SupportSet {
         }
     }
 
-    /// Derives the geometry. Manual anchors snap their normal to the surface.
+    /// Derives the geometry. Manual anchors, and others the surface has moved
+    /// away from, snap to it. Anchors over 2 mm off the part come back in
+    /// [`Supports::unrouted`]: their tips would touch nothing.
     pub fn build(&self, part: &Mesh) -> Supports {
         let bvh = Bvh::new(part);
-        let anchors: Vec<Anchor> = self
-            .anchors
-            .iter()
-            .map(|a| {
-                let mut a = a.clone();
-                if a.normal == Vec3::ZERO {
-                    if let Some((q, n)) = bvh.closest(a.pos, 2.0) {
-                        (a.pos, a.normal) = (q, n);
-                    } else {
-                        a.normal = Vec3::NEG_Z;
-                    }
-                }
-                a
-            })
-            .collect();
-        route::build(&bvh, &anchors, &self.params)
+        let (mut anchors, mut off) = (Vec::new(), Vec::new());
+        for a in &self.anchors {
+            let Some((q, n)) = bvh.closest(a.pos, 2.0) else {
+                off.push(Unrouted {
+                    id: a.id,
+                    pos: a.pos,
+                });
+                continue;
+            };
+            let mut a = a.clone();
+            // Half the tip depth still leaves the tip sunk into the part.
+            if a.normal == Vec3::ZERO || q.distance(a.pos) > self.params.tip_depth_mm / 2.0 {
+                (a.pos, a.normal) = (q, n);
+            }
+            anchors.push(a);
+        }
+        let mut out = route::build(&bvh, &anchors, &self.params);
+        out.unrouted.extend(off);
+        out.unrouted.sort_by_key(|u| u.id);
+        out
     }
 }
 

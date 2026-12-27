@@ -517,18 +517,19 @@ fn find(set: &mut [usize], mut i: usize) -> usize {
     i
 }
 
-/// Lattice nodes with a path down to the plate (level 0).
+/// Lattice nodes with a path to the plate (level 0) that only ever goes down.
+/// A path that rises first leaves a member hanging until the layers above it.
 fn grounded(edges: &BTreeSet<([i32; 3], [i32; 3])>) -> BTreeSet<[i32; 3]> {
-    let mut adj: BTreeMap<[i32; 3], Vec<[i32; 3]>> = BTreeMap::new();
+    let mut up: BTreeMap<[i32; 3], Vec<[i32; 3]>> = BTreeMap::new();
     for &(a, b) in edges {
-        adj.entry(a).or_default().push(b);
-        adj.entry(b).or_default().push(a);
+        let (lo, hi) = if a[2] < b[2] { (a, b) } else { (b, a) };
+        up.entry(lo).or_default().push(hi);
     }
     let mut seen = BTreeSet::new();
-    let mut stack: Vec<[i32; 3]> = adj.keys().filter(|n| n[2] == 0).copied().collect();
+    let mut stack: Vec<[i32; 3]> = up.keys().filter(|n| n[2] == 0).copied().collect();
     while let Some(n) = stack.pop() {
         if seen.insert(n) {
-            stack.extend(adj[&n].iter().copied());
+            stack.extend(up.get(&n).into_iter().flatten());
         }
     }
     seen

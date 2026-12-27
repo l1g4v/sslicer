@@ -306,6 +306,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let part = support::lift(&part, p.z_lift_mm);
             let set = match loaded {
                 Some(mut set) => {
+                    set.shift_z(p.z_lift_mm - set.params.z_lift_mm);
                     set.params = p;
                     set
                 }

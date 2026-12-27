@@ -597,7 +597,7 @@ impl Project {
         let mut set = match &item.supports {
             Some(s) => {
                 let mut set = s.set.clone();
-                shift_z(&mut set, params.z_lift_mm - s.set.params.z_lift_mm);
+                set.shift_z(params.z_lift_mm - s.set.params.z_lift_mm);
                 set.params = params;
                 set
             }
@@ -755,15 +755,6 @@ impl Project {
         }
         export::check_target(path, overwrite)?;
         export_stl(&all, path)
-    }
-}
-
-fn shift_z(set: &mut SupportSet, dz: f32) {
-    set.anchors.iter_mut().for_each(|a| a.pos.z += dz);
-    set.tombstones.iter_mut().for_each(|p| p.z += dz);
-    for z in &mut set.zones {
-        z.min.z += dz;
-        z.max.z += dz;
     }
 }
 
