@@ -161,7 +161,8 @@ pub struct App {
     unsaved: bool,
     /// The window was asked to close with unsaved work.
     ask_quit: bool,
-    quit_after_save: bool,
+    /// Save once no job runs, then close.
+    pub quit_after_save: bool,
 
     pub job: Option<Job>,
     /// Files waiting for the current import to finish.
@@ -610,7 +611,6 @@ impl App {
             return;
         }
         if self.draft.is_some() {
-            self.quit_after_save = false;
             self.notice = Some(Notice::Info(
                 "Apply or discard the support edits first.".into(),
             ));
@@ -660,6 +660,11 @@ impl App {
 
     /// Asks before the window closes over unsaved work.
     fn closing(&mut self, ctx: &Context) {
+        // A running job goes first: its result belongs in the file.
+        if self.quit_after_save && self.job.is_none() {
+            self.save_project(ctx, false);
+            self.quit_after_save = self.job.is_some(); // The save may be refused.
+        }
         let changed =
             self.unsaved || self.draft.is_some() || self.settings() != self.saved_settings;
         let work = changed && !self.project.items.is_empty();
@@ -677,20 +682,19 @@ impl App {
                 if ui.button("Save and close").clicked() {
                     self.ask_quit = false;
                     self.quit_after_save = true;
-                    self.save_project(ctx, false);
+                    ctx.request_repaint();
                 }
                 if ui.button("Close without saving").clicked() {
                     (self.ask_quit, self.unsaved, self.draft) = (false, false, None);
                     self.saved_settings = self.settings();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-                if ui.button("Keep working").clicked() {
-                    self.ask_quit = false;
-                }
-            });
+                ui.button("Keep working").clicked()
+            })
+            .inner
         });
-        if modal.should_close() {
-            self.ask_quit = false;
+        if modal.inner || modal.should_close() {
+            (self.ask_quit, self.quit_after_save) = (false, false);
         }
     }
 
@@ -1522,6 +1526,92 @@ pub(crate) mod tests {
         std::thread::sleep(Duration::from_millis(300));
         h.run_steps(2);
         assert!(h.state().project.items.is_empty());
+    }
+
+    #[test]
+    fn save_and_close_waits_for_the_running_job() {
+        let dir = std::env::temp_dir().join(format!("sslicer-gui-quit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.sslicer");
+        let mut h = Harness::builder()
+            .with_size([1280.0, 800.0])
+            .build_ui_state(|ui, app: &mut App| app.show(ui), app());
+        h.state_mut().project_path = Some(path.clone());
+        h.state_mut()
+            .edit(|p| Ok(p.add("cube", sslicer_core::cube(5.0), 0)));
+
+        // Asks to close and answers the question.
+        let quit = |h: &mut Harness<'_, App>, answer: &str| {
+            let root = h.input_mut().viewports.entry(egui::ViewportId::ROOT);
+            root.or_default().events.push(egui::ViewportEvent::Close);
+            h.run_steps(4); // The dialog measures itself first.
+            h.get_by_label(answer).click();
+            h.run_steps(2);
+            assert!(!h.state().ask_quit);
+        };
+        // The same while a job runs, which ends only after the answers.
+        let quit_during_job = |h: &mut Harness<'_, App>, answers: &[&str]| {
+            let ctx = h.ctx.clone();
+            let (release, held) = mpsc::channel::<()>();
+            h.state_mut().spawn_edit(
+                &ctx,
+                "Testing",
+                move |p| {
+                    let _ = held.recv();
+                    p.add("late", sslicer_core::cube(5.0), 0);
+                    Ok(())
+                },
+                |_, ()| {},
+            );
+            answers.iter().for_each(|a| quit(h, a));
+            assert!(h.state().job.as_ref().is_some_and(|j| j.label == "Testing"));
+            drop(release);
+        };
+        // Finishes all work; true when that closes the window.
+        let closes = |h: &mut Harness<'_, App>| {
+            let start = Instant::now();
+            loop {
+                h.step();
+                let root = &h.output().viewport_output[&egui::ViewportId::ROOT];
+                if root.commands.contains(&egui::ViewportCommand::Close) {
+                    return true;
+                }
+                if h.state().job.is_none() && !h.state().quit_after_save {
+                    return false;
+                }
+                assert!(start.elapsed().as_secs() < 20, "neither saved nor closed");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        // Changing one's mind calls it off, also for the next normal save.
+        quit_during_job(&mut h, &["Save and close", "Keep working"]);
+        assert!(!closes(&mut h) && !path.exists());
+        let ctx = h.ctx.clone();
+        h.state_mut().save_project(&ctx, false);
+        assert!(!closes(&mut h) && path.exists());
+
+        // The result of the job is in the file.
+        h.state_mut().unsaved = true;
+        quit_during_job(&mut h, &["Save and close"]);
+        assert!(closes(&mut h) && !h.state().unsaved);
+        assert_eq!(Project::open(&path).unwrap().0.items.len(), 3);
+
+        // Cancelling the job calls it off too.
+        h.state_mut().unsaved = true;
+        quit_during_job(&mut h, &["Save and close"]);
+        h.state_mut().cancel();
+        assert!(!closes(&mut h) && h.state().unsaved);
+
+        // Open support edits stop the save, and nothing stays pending.
+        h.state_mut().draft = Some(Draft {
+            part: 0,
+            set: SupportSet::new(SupportParams::default()),
+            history: History::new(),
+        });
+        quit(&mut h, "Save and close");
+        assert!(!closes(&mut h) && h.state().draft.is_some());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

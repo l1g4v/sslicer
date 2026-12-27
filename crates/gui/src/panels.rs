@@ -350,6 +350,9 @@ impl App {
                 ui.set_min_height(28.0);
                 if let Some(job) = &self.job {
                     ui.label(format!("{}…", job.label));
+                    if self.quit_after_save {
+                        ui.label("The window closes after saving.");
+                    }
                     match job.progress() {
                         Some(f) => {
                             ui.add(
