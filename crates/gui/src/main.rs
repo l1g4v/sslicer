@@ -2,6 +2,7 @@
 
 mod app;
 mod camera;
+mod inspect;
 mod layer;
 mod panels;
 mod render;

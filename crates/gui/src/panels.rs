@@ -66,6 +66,47 @@ fn settled(
     egui::InnerResponse::new(done.then_some(v), r)
 }
 
+/// Space for a picture of a layer that can be dragged and zoomed. Returns its
+/// area and size in image pixels. `fit` gives the view that shows everything.
+pub fn layer_canvas(
+    ui: &mut Ui,
+    name: &str,
+    view: &mut layer::View,
+    fit: impl Fn([usize; 2]) -> layer::View,
+) -> Option<(egui::Response, [usize; 2])> {
+    let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+    if rect.width() < 8.0 || rect.height() < 8.0 {
+        return None;
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, name));
+    let ppp = ui.ctx().pixels_per_point();
+    let size = [
+        ((rect.width() * ppp) as usize).clamp(8, 4096),
+        ((rect.height() * ppp) as usize).clamp(8, 4096),
+    ];
+    let whole = fit(size);
+    if view.scale <= 0.0 {
+        *view = whole;
+    }
+    if response.dragged() {
+        let d = response.drag_delta() * ppp * view.scale;
+        view.center[0] -= d.x;
+        view.center[1] += d.y;
+    }
+    if let Some(at) = response.hover_pos() {
+        let zoom = ui.input(|i| (i.smooth_scroll_delta().y * 0.004).exp() * i.zoom_delta());
+        if zoom != 1.0 {
+            let scale = (view.scale / zoom).clamp(0.001, whole.scale * 1.5);
+            // Keep the point under the pointer in place.
+            let off = (at - rect.center()) * ppp;
+            view.center[0] += off.x * (view.scale - scale);
+            view.center[1] -= off.y * (view.scale - scale);
+            view.scale = scale;
+        }
+    }
+    Some((response, size))
+}
+
 fn duration(seconds: f32) -> String {
     let m = (seconds / 60.0).round() as u32;
     if m < 60 {
@@ -1290,7 +1331,16 @@ impl App {
     }
 
     pub fn main_area(&mut self, ui: &mut Ui) {
-        if self.sliced.is_some() && self.step >= Step::Slice {
+        self.inspect_bar(ui);
+        if self.inspected_z().is_some() {
+            egui::Panel::right("section")
+                .resizable(true)
+                .default_size(ui.available_width() * 0.42)
+                .min_size(200.0)
+                .max_size(ui.available_width() * 0.6)
+                .show(ui, |ui| self.section_panel(ui));
+        }
+        if self.layer_preview() {
             egui::Panel::right("layer")
                 .resizable(true)
                 .default_size(ui.available_width() * 0.55)
@@ -1363,43 +1413,17 @@ impl App {
             }
         });
 
-        let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-        if rect.width() < 8.0 || rect.height() < 8.0 {
-            return;
-        }
-        response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, "Layer preview"));
-        let ppp = ui.ctx().pixels_per_point();
-        let size = [
-            ((rect.width() * ppp) as usize).clamp(8, 4096),
-            ((rect.height() * ppp) as usize).clamp(8, 4096),
-        ];
         let [vx, vy, _] = s.printer.volume_mm;
-        let whole = (vx / size[0] as f32).max(vy / size[1] as f32) * 1.04;
-        let view = &mut self.layer_view;
-        if view.scale <= 0.0 {
-            *view = layer::View {
-                center: [0.0; 2],
-                scale: whole,
-            };
-        }
-        if response.dragged() {
-            let d = response.drag_delta() * ppp * view.scale;
-            view.center[0] -= d.x;
-            view.center[1] += d.y;
-        }
-        if let Some(at) = response.hover_pos() {
-            let zoom = ui.input(|i| (i.smooth_scroll_delta().y * 0.004).exp() * i.zoom_delta());
-            if zoom != 1.0 {
-                let scale = (view.scale / zoom).clamp(0.001, whole * 1.5);
-                // Keep the point under the pointer in place.
-                let off = (at - rect.center()) * ppp;
-                view.center[0] += off.x * (view.scale - scale);
-                view.center[1] -= off.y * (view.scale - scale);
-                view.scale = scale;
-            }
-        }
-        let view = *view;
+        let fit = |[w, h]: [usize; 2]| layer::View {
+            center: [0.0; 2],
+            scale: (vx / w as f32).max(vy / h as f32) * 1.04,
+        };
+        let Some((response, size)) = layer_canvas(ui, "Layer preview", &mut self.layer_view, fit)
+        else {
+            return;
+        };
+        let ppp = ui.ctx().pixels_per_point();
+        let (rect, view) = (response.rect, self.layer_view);
         let fresh = matches!(&self.layer_texture,
             Some((_, l, v, z)) if *l == self.layer && *v == view && *z == size);
         if !fresh {
@@ -1463,6 +1487,10 @@ impl App {
                         ("Shift while rotating", "15° steps"),
                         ("Delete", "Remove selected contacts (Support)"),
                         ("Up, Down, Page Up, Page Down", "Change layer (Slice)"),
+                        (
+                            "I",
+                            "Inspect inside; Up, Down, Page Up, Page Down move the cut",
+                        ),
                         ("F, Home", "Focus the part, reset the view"),
                         ("Tab, Space", "Walk through the controls, press one"),
                         ("Esc", "Cancel the running task"),

@@ -51,7 +51,11 @@ struct Out {
     if u.volume.w > 0.5 && (any(abs(v.world.xy) > half) || v.world.z > u.volume.z + 0.001) {
         c = vec3(0.86, 0.24, 0.20);
     } else if !front {
-        // The inside of a cut-open part.
+        if u.eye.w < 1e30 {
+            // Cut open: the back of a face shows where the cut goes through solid.
+            // Light and flat, like the solid areas of the cross-section.
+            return vec4(0.92, 0.92, 0.92, 1.0);
+        }
         return vec4(c * 0.45, 1.0);
     } else if u.volume.w > 1.5 && n.z < -0.7072 && v.world.z > 0.05 {
         c = mix(c, vec3(0.93, 0.58, 0.20), 0.65);
