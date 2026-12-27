@@ -354,6 +354,7 @@ impl App {
         self.plan = None;
         self.orientations = None;
         self.drag = None;
+        self.problem_pos.clear();
         self.clear_slices();
     }
 
@@ -1454,6 +1455,56 @@ pub(crate) mod tests {
         std::thread::sleep(Duration::from_millis(300));
         h.run_steps(2);
         assert!(h.state().project.items.is_empty());
+    }
+
+    #[test]
+    fn overlapping_parts_warn_once() {
+        let mut app = app();
+        app.step = Step::Prepare;
+        let (_, b) = app
+            .edit(|p| {
+                let a = p.add("table", sslicer_core::cube(15.0), 0);
+                let b = p.add("block", sslicer_core::cube(15.0), 0);
+                p.move_by(b, 20.0, 0.0); // 5 mm apart
+                Ok((a, b))
+            })
+            .unwrap();
+        let overlaps = |app: &App| {
+            app.problems()
+                .iter()
+                .filter(|p| p.text.contains("may overlap"))
+                .count()
+        };
+        assert_eq!(overlaps(&app), 0, "5 mm apart must not warn");
+        app.edit(|p| p.move_by(b, -10.0, 0.0)).unwrap(); // 5 mm into each other
+        let hits: Vec<_> = app
+            .problems()
+            .into_iter()
+            .filter(|p| p.text.contains("may overlap"))
+            .collect();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].text.contains("table") && hits[0].text.contains("block"));
+        app.edit(|p| {
+            p.add_bed(None); // A second bed for the block.
+            p.move_to_bed(b, 1)
+        })
+        .unwrap();
+        assert_eq!(overlaps(&app), 0, "different beds must not warn");
+    }
+
+    #[test]
+    fn problem_stepping_wraps() {
+        let mut app = app();
+        // Three unreachable contacts: Next visits three positions, then wraps.
+        let seen: Vec<usize> = (0..4)
+            .map(|_| app.cycle_problem(ProblemKind::Unrouted, 1, 3))
+            .collect();
+        assert_eq!(seen, [1, 2, 0, 1]);
+        assert_eq!(app.cycle_problem(ProblemKind::Unrouted, -1, 3), 0);
+        // A changed count keeps the position inside.
+        app.problem_pos.insert(ProblemKind::Islands, 5);
+        app.clamp_problem(ProblemKind::Islands, 2);
+        assert_eq!(app.problem_pos[&ProblemKind::Islands], 1);
     }
 
     /// Types into a number field of the profile window.

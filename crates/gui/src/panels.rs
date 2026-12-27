@@ -1787,80 +1787,129 @@ impl App {
         );
     }
 
-    /// Problems in plain words, each with a button that shows it.
-    fn warnings(&mut self, ui: &mut Ui, ctx: &Context) {
-        enum Go {
-            Part(u32),
-            Spot(Vec3),
-            Layer(usize),
-            Cup(usize, Vec3),
-        }
-        let mut list: Vec<(String, Option<Go>)> = Vec::new();
+    /// The problems of the current plate, in plain words, each with the places
+    /// that show it. Built without drawing, so the footer can count them.
+    pub(crate) fn problems(&self) -> Vec<Problem> {
+        let mut list: Vec<Problem> = Vec::new();
         for item in self.project.on_plate(self.plate) {
             let Some(info) = self.info_of(item.id) else {
                 continue;
             };
             let name = &item.name;
             if self.is_outside(&info.bounds) {
-                list.push((
-                    format!("{name} is outside the build volume."),
-                    Some(Go::Part(item.id)),
-                ));
+                list.push(Problem {
+                    text: format!("{name} is outside the build volume."),
+                    kind: None,
+                    spots: vec![Go::Part(item.id)],
+                });
             }
             if item.mesh.triangle_count() > self.max_triangles {
-                list.push((
-                    format!("{name} is too detailed to show, but it can be sliced."),
-                    None,
-                ));
+                list.push(Problem {
+                    text: format!("{name} is too detailed to show, but it can be sliced."),
+                    kind: None,
+                    spots: Vec::new(),
+                });
             }
             // A few mm² of overhang (engraving, small chamfers) print fine.
             if self.step >= Step::Slice && item.supports.is_none() && info.overhang > 5.0 {
-                list.push((
-                    format!("{name} has overhangs but no supports."),
-                    Some(Go::Part(item.id)),
-                ));
+                list.push(Problem {
+                    text: format!("{name} has overhangs but no supports."),
+                    kind: None,
+                    spots: vec![Go::Part(item.id)],
+                });
             }
             let Some(s) = item.supports.as_ref().filter(|_| self.draft.is_none()) else {
                 continue;
             };
             let r = &s.report;
             if self.step >= Step::Support {
-                let mut add = |n: usize, one: &str, many: &str, at: Option<Vec3>| {
-                    let what = if n == 1 { one } else { many };
+                let mut add = |kind, n, one, many, spots| {
                     if n > 0 {
-                        list.push((format!("{name}: {n} {what}."), at.map(Go::Spot)));
+                        let what = if n == 1 { one } else { many };
+                        list.push(Problem {
+                            text: format!("{name}: {n} {what}."),
+                            kind: Some(kind),
+                            spots,
+                        });
                     }
                 };
                 add(
+                    ProblemKind::Islands,
                     r.islands.len(),
                     "area starts in mid-air",
                     "areas start in mid-air",
-                    r.islands.first().map(|i| i.pos),
+                    r.islands.iter().map(|i| Go::Spot(i.pos)).collect(),
                 );
                 add(
+                    ProblemKind::LowPoints,
                     r.unsupported_minima.len(),
                     "low point has no support",
                     "low points have no support",
-                    r.unsupported_minima.first().copied(),
+                    r.unsupported_minima.iter().copied().map(Go::Spot).collect(),
                 );
                 add(
+                    ProblemKind::Unrouted,
                     r.unrouted.len(),
                     "contact could not reach the plate",
                     "contacts could not reach the plate",
-                    r.unrouted.first().map(|u| u.pos),
+                    r.unrouted.iter().map(|u| Go::Anchor(u.id, u.pos)).collect(),
                 );
                 add(
+                    ProblemKind::Collisions,
                     r.collisions.len(),
                     "support touches the part",
                     "supports touch the part",
-                    r.collisions.first().map(|c| c.a),
+                    r.collisions.iter().map(|c| Go::Spot(c.a)).collect(),
                 );
-                add(
-                    r.weak_layers.len(),
-                    "layer may tear off its supports",
-                    "layers may tear off their supports",
-                    None,
-                );
+                if !r.weak_layers.is_empty() {
+                    let n = r.weak_layers.len();
+                    list.push(Problem {
+                        text: format!(
+                            "{name}: {n} {}.",
+                            if n == 1 {
+                                "layer may tear off its supports"
+                            } else {
+                                "layers may tear off their supports"
+                            }
+                        ),
+                        kind: None,
+                        spots: Vec::new(),
+                    });
+                }
+            }
+        }
+        // Parts on one bed whose boxes overlap would print fused. Boxes
+        // overestimate, so the warning says "may".
+        // ponytail: bounding boxes overestimate; an outline test would settle
+        // false alarms if they annoy.
+        if self.step > Step::Import {
+            let placed: Vec<(u32, String, Aabb)> = self
+                .project
+                .on_plate(self.plate)
+                .filter_map(|i| {
+                    self.info_of(i.id)
+                        .map(|info| (i.id, i.name.clone(), info.bounds))
+                })
+                .collect();
+            let overlaps = 0.01;
+            let deep = |lo: f32, hi: f32, other_lo: f32, other_hi: f32| {
+                hi.min(other_hi) - lo.max(other_lo) > overlaps
+            };
+            for (i, (id_a, name_a, a)) in placed.iter().enumerate() {
+                for (_id_b, name_b, b) in &placed[i + 1..] {
+                    if deep(a.min.x, a.max.x, b.min.x, b.max.x)
+                        && deep(a.min.y, a.max.y, b.min.y, b.max.y)
+                        && deep(a.min.z, a.max.z, b.min.z, b.max.z)
+                    {
+                        list.push(Problem {
+                            text: format!(
+                                "{name_a} and {name_b} may overlap. Use Arrange all in Prepare."
+                            ),
+                            kind: None,
+                            spots: vec![Go::Part(*id_a)],
+                        });
+                    }
+                }
             }
         }
         if let Some(s) = &self.sliced
@@ -1886,28 +1935,63 @@ impl App {
                 } else {
                     "A hollow open only to the film acts as a suction cup"
                 };
-                list.push((
-                    format!(
+                list.push(Problem {
+                    text: format!(
                         "{what} ({:.0} mm²). Add a drain hole at its lowest end.",
                         c.area_mm2
                     ),
-                    Some(Go::Cup(c.layer as usize, c.pos)),
-                ));
+                    kind: None,
+                    spots: vec![Go::Cup(c.layer as usize, c.pos)],
+                });
             }
         }
-        let _ = ctx;
+        list
+    }
+
+    /// Problems in plain words, each with a button that shows it. Kinds with
+    /// several positions step through them, "2 of 5" and all.
+    fn warnings(&mut self, ui: &mut Ui, _ctx: &Context) {
+        let list = self.problems();
         if list.is_empty() {
             return;
         }
         ui.add_space(8.0);
-        heading(ui, "Check these");
+        self.warnings_rect = Some(heading(ui, "Check these"));
         let mut go = None;
-        for (text, target) in list {
+        for problem in list {
             ui.horizontal_wrapped(|ui| {
-                if let Some(t) = target
-                    && ui.button("Show").clicked()
-                {
-                    go = Some(t);
+                let Problem { text, kind, spots } = problem;
+                match (kind, spots.len()) {
+                    (Some(kind), n) if n > 1 => {
+                        self.clamp_problem(kind, n);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button("Previous")
+                                .on_hover_text("The position before this one")
+                                .clicked()
+                            {
+                                self.cycle_problem(kind, -1, n);
+                            }
+                            let i = self.problem_pos.get(&kind).copied().unwrap_or(0);
+                            ui.label(format!("{} of {n}", i + 1));
+                            if ui
+                                .button("Next")
+                                .on_hover_text("The position after this one")
+                                .clicked()
+                            {
+                                self.cycle_problem(kind, 1, n);
+                            }
+                        });
+                        let i = self.problem_pos.get(&kind).copied().unwrap_or(0);
+                        go = spots.get(i).cloned();
+                    }
+                    _ => {
+                        if let Some(spot) = spots.first()
+                            && ui.button("Show").clicked()
+                        {
+                            go = Some(spot.clone());
+                        }
+                    }
                 }
                 ui.colored_label(WARN, text);
             });
