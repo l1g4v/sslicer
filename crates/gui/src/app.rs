@@ -975,6 +975,28 @@ impl App {
         }
     }
 
+    /// Sets a preset view; 0 is the default, as Home.
+    pub fn set_view(&mut self, n: usize) {
+        match n {
+            0 => self.camera = Camera::for_volume(self.printer.volume_mm),
+            n if n <= crate::camera::VIEWS.len() => {
+                let (_, yaw, pitch) = crate::camera::VIEWS[n - 1];
+                self.camera.look(yaw, pitch);
+            }
+            _ => {}
+        }
+    }
+
+    /// Turns the part so that `normal` points down; one undo step.
+    pub fn lay_flat(&mut self, id: u32, normal: Vec3) {
+        if self
+            .edit(|p| p.rotate(id, Quat::from_rotation_arc(normal, -Vec3::Z)))
+            .is_some()
+        {
+            self.tool = Tool::Move;
+        }
+    }
+
     fn shortcuts(&mut self, ui: &Context) {
         if self.dialog.is_some() {
             return; // Keys belong to the profile window.
@@ -1009,10 +1031,27 @@ impl App {
         if pressed(Modifiers::NONE, Key::Home) {
             self.camera = Camera::for_volume(self.printer.volume_mm);
         }
+        // Plain digits pick a preset view; the steps use Ctrl+digit.
+        for (n, key) in [
+            Key::Num0,
+            Key::Num1,
+            Key::Num2,
+            Key::Num3,
+            Key::Num4,
+            Key::Num5,
+            Key::Num6,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if pressed(Modifiers::NONE, key) {
+                self.set_view(n);
+            }
+        }
         if pressed(Modifiers::NONE, Key::Escape) {
             if self.job.is_some() {
                 self.cancel();
-            } else if self.tool == Tool::Drain {
+            } else if matches!(self.tool, Tool::Drain | Tool::LayFlat) {
                 self.tool = Tool::Move;
             } else if self.inspected_z().is_some() {
                 self.toggle_inspect();
@@ -1058,10 +1097,24 @@ impl App {
                 (Key::M, Tool::Move),
                 (Key::R, Tool::Rotate),
                 (Key::S, Tool::Scale),
+                (Key::L, Tool::LayFlat),
             ] {
                 if pressed(Modifiers::NONE, key) {
                     self.tool = tool;
                 }
+            }
+        }
+        if self.step == Step::Support {
+            // Ctrl+A selects every contact; Enter applies the support edits.
+            if pressed(ctrl, Key::A)
+                && let Some(ids) = self
+                    .anchor_set()
+                    .map(|s| s.anchors.iter().map(|a| a.id).collect::<BTreeSet<u32>>())
+            {
+                self.anchors = ids;
+            }
+            if pressed(Modifiers::NONE, Key::Enter) && self.draft.is_some() {
+                self.apply_draft(ui);
             }
         }
         if pressed(Modifiers::NONE, Key::Delete) {

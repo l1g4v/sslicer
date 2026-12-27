@@ -230,7 +230,7 @@ impl App {
                 .windows(2)
                 .map(|w| egui::emath::Rect::from_two_pos(w[0], w[1]).distance_to_pos(at))
                 .fold(f32::MAX, f32::min),
-            Tool::Drain => f32::MAX,
+            Tool::Drain | Tool::LayFlat => f32::MAX,
         };
         (0..3)
             .map(|i| (i, near(i)))
@@ -279,7 +279,7 @@ impl App {
                 self.selected = Some(id);
                 self.orientations = None;
             }
-            if self.tool == Tool::Move {
+            if matches!(self.tool, Tool::Move | Tool::LayFlat) {
                 return Drag::Move { from, axis: None };
             }
         }
@@ -402,6 +402,24 @@ impl App {
         if self.tool == Tool::Drain && self.step == Step::Prepare {
             self.click_hole(rect, at);
             return;
+        }
+        if self.tool == Tool::LayFlat && self.step == Step::Prepare {
+            if let Some((id, _, Some(tri))) = self.pick(rect, at) {
+                let normal = self
+                    .project
+                    .on_plate(self.plate)
+                    .find(|item| item.id == id)
+                    .and_then(|item| {
+                        let mesh = &item.mesh;
+                        mesh.triangles
+                            .get(tri)
+                            .map(|t| geom::normal(&t.map(|v| mesh.vertices[v as usize])))
+                    });
+                if let Some(normal) = normal.filter(|n| *n != Vec3::ZERO) {
+                    self.lay_flat(id, normal);
+                    return;
+                }
+            }
         }
         let hit = self.pick(rect, at);
         match hit {
@@ -657,7 +675,7 @@ impl App {
                     Tool::Rotate => {
                         painter.add(egui::Shape::line(self.ring(rect, c, i), stroke));
                     }
-                    Tool::Drain => {}
+                    Tool::Drain | Tool::LayFlat => {}
                 }
             }
             if let (Some(t), Some(at)) = (preview, hover) {
@@ -719,9 +737,11 @@ impl App {
             (Step::Prepare, Tool::Drain) => {
                 "Click the surface to place a hole, or a hole to change it. Esc to stop."
             }
+            (Step::Prepare, Tool::LayFlat) => {
+                "Click a face: the part turns so that face points down. Esc to stop."
+            }
             (Step::Support, _) if self.anchor_set().is_some() => {
-                "Click the part to add a support, click a dot to select it, drag a dot to move \
-                 it. Shift+drag selects several."
+                "Click: add or select   Drag: move   Right-click: remove   Shift+drag: several"
             }
             _ => "Right drag: turn view   Middle drag: pan   Wheel: zoom   F: focus part",
         };

@@ -7,11 +7,11 @@
 
 use std::sync::Arc;
 
-use eframe::egui::{self, Button, Color32, DragValue, Slider, TextureHandle, Ui};
+use eframe::egui::{self, Align, Button, Color32, DragValue, Layout, Slider, TextureHandle, Ui};
 use sslicer_core::slice::layer_span;
 use sslicer_core::{Mesh, Resin};
 
-use crate::app::{App, Step};
+use crate::app::{App, Step, Tool};
 use crate::layer::{self, View};
 use crate::panels::layer_canvas;
 
@@ -158,45 +158,87 @@ impl App {
         meshes
     }
 
-    /// The strip above the 3D view.
+    /// The strip above the 3D view: placement tools, the inspect toggle with
+    /// its height controls, and the preset views. Shown whenever the bed has a
+    /// part.
     pub fn inspect_bar(&mut self, ui: &mut Ui) {
-        let Some(levels) = self.levels() else { return };
+        if self.project.on_plate(self.plate).next().is_none() {
+            return; // Nothing to place or look at.
+        }
+        let levels = self.levels();
         egui::Panel::top("inspect").show(ui, |ui| {
             ui.add_space(3.0);
-            ui.horizontal(|ui| {
-                let toggle = Button::selectable(self.inspect.on, "Inspect inside");
-                if ui
-                    .add(toggle.frame_when_inactive(true))
-                    .on_hover_text("Cut the view open at a height (I)")
-                    .clicked()
-                {
-                    self.toggle_inspect();
+            ui.horizontal_wrapped(|ui| {
+                // Placement tools, Prepare only.
+                if self.step == Step::Prepare {
+                    for (tool, name, key) in [
+                        (Tool::Move, "Move", "M"),
+                        (Tool::Rotate, "Rotate", "R"),
+                        (Tool::Scale, "Scale", "S"),
+                        (Tool::LayFlat, "Lay flat", "L"),
+                    ] {
+                        let button = Button::selectable(self.tool == tool, name)
+                            .frame_when_inactive(true)
+                            .min_size(egui::vec2(0.0, 28.0));
+                        if ui.add(button).on_hover_text(key).clicked() {
+                            self.tool = tool;
+                        }
+                    }
+                    ui.separator();
                 }
-                let Some(mut z) = self.inspected_z() else {
-                    return;
-                };
-                let l = ui.label("Height");
-                let height = DragValue::new(&mut z)
-                    .range(levels.bottom..=levels.top)
-                    .speed(levels.layer_height)
-                    .max_decimals(3)
-                    .suffix(" mm");
-                if ui.add(height).labelled_by(l.id).changed() {
-                    self.inspect_at(z);
+                // Inspect inside, when there are heights to cut.
+                if let Some(levels) = levels {
+                    let toggle = Button::selectable(self.inspect.on, "Inspect inside");
+                    if ui
+                        .add(toggle.frame_when_inactive(true))
+                        .on_hover_text("Cut the view open at a height (I)")
+                        .clicked()
+                    {
+                        self.toggle_inspect();
+                    }
+                    if let Some(mut z) = self.inspected_z() {
+                        let l = ui.label("Height");
+                        let height = DragValue::new(&mut z)
+                            .range(levels.bottom..=levels.top)
+                            .speed(levels.layer_height)
+                            .max_decimals(3)
+                            .suffix(" mm");
+                        if ui.add(height).labelled_by(l.id).changed() {
+                            self.inspect_at(z);
+                        }
+                        if ui.button("Down").on_hover_text("One layer down").clicked() {
+                            self.step_inspect(-1);
+                        }
+                        let mut shown = levels.layer(z) + 1;
+                        ui.spacing_mut().slider_width = (ui.available_width() - 210.0).max(60.0);
+                        let slider =
+                            ui.add(Slider::new(&mut shown, 1..=levels.count).show_value(false));
+                        if ui.button("Up").on_hover_text("One layer up").clicked() {
+                            self.step_inspect(1);
+                        }
+                        let l = ui.label(format!("Layer {shown} of {}", levels.count));
+                        if slider.labelled_by(l.id).changed() {
+                            self.inspect_at(levels.top_of(shown - 1));
+                        }
+                    }
                 }
-                if ui.button("Down").on_hover_text("One layer down").clicked() {
-                    self.step_inspect(-1);
-                }
-                let mut shown = levels.layer(z) + 1;
-                ui.spacing_mut().slider_width = (ui.available_width() - 210.0).max(60.0);
-                let slider = ui.add(Slider::new(&mut shown, 1..=levels.count).show_value(false));
-                if ui.button("Up").on_hover_text("One layer up").clicked() {
-                    self.step_inspect(1);
-                }
-                let l = ui.label(format!("Layer {shown} of {}", levels.count));
-                if slider.labelled_by(l.id).changed() {
-                    self.inspect_at(levels.top_of(shown - 1));
-                }
+                // Preset views, on the right.
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.menu_button("View", |ui| {
+                        let views = std::iter::once(("Default", 0usize)).chain(
+                            crate::camera::VIEWS
+                                .iter()
+                                .enumerate()
+                                .map(|(i, (name, _, _))| (*name, i + 1)),
+                        );
+                        for (name, n) in views {
+                            if ui.button(format!("{name} ({n})")).clicked() {
+                                self.set_view(n);
+                                ui.close();
+                            }
+                        }
+                    });
+                });
             });
             ui.add_space(2.0);
         });

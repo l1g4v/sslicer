@@ -5,6 +5,16 @@ use glam::{Mat4, Vec3, Vec4Swizzles};
 
 const FOV: f32 = 0.6;
 
+/// Preset views: name, (yaw, pitch), keys 1 to 6; key 0 is the default view.
+pub const VIEWS: [(&str, f32, f32); 6] = [
+    ("Top", 0.0, 1.5),
+    ("Bottom", 0.0, -1.5),
+    ("Front", -std::f32::consts::FRAC_PI_2, 0.0),
+    ("Back", std::f32::consts::FRAC_PI_2, 0.0),
+    ("Left", std::f32::consts::PI, 0.0),
+    ("Right", 0.0, 0.0),
+];
+
 #[derive(Clone, Copy)]
 pub struct Camera {
     pub target: Vec3,
@@ -78,6 +88,12 @@ impl Camera {
         self.pitch = (self.pitch + d.y * 0.008).clamp(-1.5, 1.5);
     }
 
+    /// Points the camera in a direction, keeping target and distance.
+    pub fn look(&mut self, yaw: f32, pitch: f32) {
+        self.yaw = yaw;
+        self.pitch = pitch.clamp(-1.5, 1.5);
+    }
+
     pub fn pan(&mut self, rect: Rect, d: Vec2) {
         let scale = 2.0 * self.distance * (FOV * 0.5).tan() / rect.height();
         let right = Vec3::Z.cross(self.back()).normalize();
@@ -108,5 +124,33 @@ mod tests {
         assert!(rect.contains(on_screen));
         let back = camera.on_plane(rect, on_screen, 0.0).unwrap();
         assert!(back.distance(p) < 0.05, "{back}");
+    }
+
+    #[test]
+    fn preset_views_point_the_right_way() {
+        let mut camera = Camera::for_volume([150.0, 80.0, 160.0]);
+        let (target, distance) = (camera.target, camera.distance);
+        for (name, yaw, pitch) in VIEWS {
+            camera.look(yaw, pitch);
+            // Views change angles only.
+            assert_eq!(camera.target, target, "{name}");
+            assert_eq!(camera.distance, distance, "{name}");
+            let dir = (camera.eye() - target).normalize();
+            let want = match name {
+                "Top" => Vec3::Z,
+                "Bottom" => -Vec3::Z,
+                "Front" => -Vec3::Y,
+                "Back" => Vec3::Y,
+                "Left" => -Vec3::X,
+                _ => Vec3::X,
+            };
+            // Top and Bottom stop short of vertical by the pitch limit.
+            let min_dot = if matches!(name, "Top" | "Bottom") {
+                5f32.to_radians().cos()
+            } else {
+                1.0 - 1e-4
+            };
+            assert!(dir.dot(want) > min_dot, "{name}: {dir}");
+        }
     }
 }
