@@ -77,6 +77,77 @@ impl SplitOptions {
     }
 }
 
+impl PegOptions {
+    /// Checks the dimensions, returning a clear message for bad input.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        let mm = |name: &str, v: f64, lo: f64, hi: f64| -> std::result::Result<(), String> {
+            if !v.is_finite() || !(lo..=hi).contains(&v) {
+                return Err(format!("{name} must be between {lo} and {hi} mm"));
+            }
+            Ok(())
+        };
+        mm("peg diameter", self.diameter, 0.5, 50.0)?;
+        mm("peg length", self.length, 0.5, 50.0)?;
+        mm("peg clearance", self.clearance, 0.0, 2.0)
+    }
+}
+
+/// The tunable split settings saved with a project. The build volume comes
+/// from the printer, so it is not stored here.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SplitSettings {
+    /// Clearance kept on every side of the volume (mm).
+    pub margin_mm: f32,
+    /// Cuts leaving a region thinner than this are rejected (mm).
+    pub min_section_mm: f32,
+    /// Give up beyond this many parts.
+    pub max_parts: usize,
+    /// Alignment pegs and sockets, if wanted.
+    pub pegs: Option<PegOptions>,
+}
+
+impl Default for SplitSettings {
+    fn default() -> Self {
+        SplitSettings {
+            margin_mm: 2.0,
+            min_section_mm: 2.0,
+            max_parts: 64,
+            pegs: None,
+        }
+    }
+}
+
+impl SplitSettings {
+    /// Split options for a printer's build volume.
+    pub fn to_options(&self, volume: [f32; 3]) -> SplitOptions {
+        SplitOptions {
+            volume,
+            margin: self.margin_mm,
+            min_section: self.min_section_mm,
+            pegs: self.pegs,
+            max_parts: self.max_parts,
+        }
+    }
+
+    /// Checks the settings, returning a clear message for bad input.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if !self.margin_mm.is_finite() || !(0.0..=50.0).contains(&self.margin_mm) {
+            return Err("margin must be between 0 and 50 mm".into());
+        }
+        if !self.min_section_mm.is_finite() || !(0.5..=50.0).contains(&self.min_section_mm) {
+            return Err("minimum section must be between 0.5 and 50 mm".into());
+        }
+        if !(1..=256).contains(&self.max_parts) {
+            return Err("max parts must be between 1 and 256".into());
+        }
+        if let Some(p) = &self.pegs {
+            p.validate()?;
+        }
+        Ok(())
+    }
+}
+
 /// One planned cut and its score terms.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Cut {

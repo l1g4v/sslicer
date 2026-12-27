@@ -18,9 +18,6 @@ pub struct Strut {
     pub lands: bool,
 }
 
-const LINK: f32 = 10.0;
-const BRANCH_MAX: f32 = 10.0;
-
 struct Router<'a> {
     bvh: &'a Bvh,
     p: &'a SupportParams,
@@ -66,10 +63,16 @@ impl Router<'_> {
         let p = self.p;
         let down = Vec3::NEG_Z;
         let mut n = a.normal.normalize_or(down);
-        // "Normal as needed": at most 60 degrees from straight down.
-        if n.angle_between(down) > 60f32.to_radians() {
+        // "Normal as needed": at most `head_max_tilt_deg` from straight down.
+        let tilt = p.head_max_tilt_deg.to_radians();
+        if n.angle_between(down) > tilt {
             let side = Vec3::new(n.x, n.y, 0.0).normalize_or_zero();
-            n = (down * 0.5 + side * 0.75f32.sqrt()).normalize();
+            let (sin, cos) = if p.head_max_tilt_deg == 60.0 {
+                (0.75f32.sqrt(), 0.5) // exact values; `cos()` is one ulp off
+            } else {
+                tilt.sin_cos()
+            };
+            n = (down * cos + side * sin).normalize();
         }
         let tip_r = a.tip_diameter.unwrap_or(p.tip_diameter_mm) / 2.0;
         let base_r = (p.tip_base_diameter_mm / 2.0).max(tip_r);
@@ -193,7 +196,7 @@ impl Router<'_> {
             if merge {
                 for (j, n) in nodes.iter().enumerate() {
                     let d = a.truncate().distance(n.p.truncate());
-                    if !n.live || d > LINK {
+                    if !n.live || d > self.p.merge_distance_mm {
                         continue;
                     }
                     // 45 degrees at most: drop at least half the horizontal gap.
@@ -259,7 +262,7 @@ impl Router<'_> {
             let mut v: Vec<(f32, usize)> = (0..at.len())
                 .filter(|&j| j != i)
                 .map(|j| (at[i].distance(at[j]), j))
-                .filter(|&(d, _)| d <= LINK && d > 0.1)
+                .filter(|&(d, _)| d <= self.p.merge_distance_mm && d > 0.1)
                 .collect();
             v.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
             v
@@ -275,7 +278,7 @@ impl Router<'_> {
                 }
             }
             Cross::Mst => {
-                // Kruskal over links shorter than LINK.
+                // Kruskal over links shorter than the merge distance.
                 let mut all: Vec<(f32, usize, usize)> = (0..at.len())
                     .flat_map(|i| {
                         near(i)
@@ -318,7 +321,7 @@ impl Router<'_> {
                     self.push(a, b, r);
                 }
                 flip = !flip;
-                z += LINK.max(d);
+                z += self.p.merge_distance_mm.max(d);
             }
         }
     }
@@ -342,7 +345,7 @@ impl Router<'_> {
         let mut load: BTreeMap<[i32; 3], u32> = BTreeMap::new();
         for &(id, h) in heads {
             let (ci, cj) = ((h.x / half).round() as i32, (h.y / half).round() as i32);
-            let reach = (BRANCH_MAX / half).ceil() as i32;
+            let reach = (self.p.branch_max_mm / half).ceil() as i32;
             let top = ((h.z - base) / rise).floor() as i32;
             let mut options = Vec::new();
             for i in ci - reach..=ci + reach {
@@ -354,7 +357,7 @@ impl Router<'_> {
                         let q = pos([i, j, k]);
                         let dz = h.z - q.z;
                         let flat = h.truncate().distance(q.truncate());
-                        if h.distance(q) <= BRANCH_MAX && flat <= dz + 1e-3 {
+                        if h.distance(q) <= p.branch_max_mm && flat <= dz + 1e-3 {
                             options.push((h.distance(q), [i, j, k]));
                         }
                     }

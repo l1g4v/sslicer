@@ -218,6 +218,7 @@ fn saved_project_opens_the_same() {
     set.delete(gone);
     project.set_supports(a, set).unwrap();
     let setup = Setup {
+        settings: None,
         printer: Some(printer().id),
         resin: Some(resin()),
     };

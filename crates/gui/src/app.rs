@@ -10,9 +10,10 @@ use eframe::egui::{self, Color32, Context, Key, KeyboardShortcut, Modifiers, Tex
 use sslicer_core::mesh::Aabb;
 use sslicer_core::prep::history::History;
 use sslicer_core::prep::hollow::HollowOptions;
-use sslicer_core::prep::orient::Orientation;
-use sslicer_core::prep::split::SplitPlan;
-use sslicer_core::project::{EXTENSION, Item, Project, Setup, Sliced};
+use sslicer_core::prep::orient::{OrientWeights, Orientation};
+use sslicer_core::prep::repair::RepairOptions;
+use sslicer_core::prep::split::{SplitPlan, SplitSettings};
+use sslicer_core::project::{EXTENSION, Item, Project, Settings, Setup, Sliced};
 use sslicer_core::support::{Preset, SupportParams, SupportSet};
 use sslicer_core::{Device, JobCtx, Mesh, Printer, Resin, SliceOptions, profile};
 
@@ -106,7 +107,12 @@ pub struct App {
     pub scale_percent: [f32; 3],
     pub scale_linked: bool,
     pub hollow: HollowOptions,
-    pub pegs: bool,
+    pub repair: RepairOptions,
+    pub split: SplitSettings,
+    pub orient: OrientWeights,
+    pub arrange_gap: f32,
+    /// Settings as last saved or opened, to notice unsaved changes.
+    saved_settings: Settings,
     pub orientations: Option<(u32, Vec<Orientation>)>,
     pub plan: Option<(u32, SplitPlan, Vec<Arc<Mesh>>)>,
 
@@ -157,7 +163,7 @@ impl App {
             .find(|r| r.name.starts_with("Standard"))
             .unwrap_or(&resins[0])
             .clone();
-        App {
+        let mut app = App {
             step: Step::Import,
             project: Project::default(),
             history: History::new(),
@@ -179,7 +185,11 @@ impl App {
             scale_percent: [100.0; 3],
             scale_linked: true,
             hollow: HollowOptions::default(),
-            pegs: false,
+            repair: RepairOptions::default(),
+            split: SplitSettings::default(),
+            orient: OrientWeights::default(),
+            arrange_gap: Settings::default().arrange_gap_mm,
+            saved_settings: Settings::default(),
             orientations: None,
             plan: None,
             preset: Preset::Medium,
@@ -206,7 +216,35 @@ impl App {
             drag: None,
             markers: Default::default(),
             max_triangles: usize::MAX,
+        };
+        app.saved_settings = app.settings();
+        app
+    }
+
+    /// The modifier options as they are saved with a project.
+    pub fn settings(&self) -> Settings {
+        Settings {
+            preset: self.preset,
+            support: self.params.clone(),
+            hollow: self.hollow,
+            repair: self.repair,
+            split: self.split.clone(),
+            orient: self.orient,
+            arrange_gap_mm: self.arrange_gap,
+            slice: self.options.clone(),
         }
+    }
+
+    fn apply_settings(&mut self, s: Settings) {
+        self.preset = s.preset;
+        self.params = s.support;
+        self.hollow = s.hollow;
+        self.repair = s.repair;
+        self.split = s.split;
+        self.orient = s.orient;
+        self.arrange_gap = s.arrange_gap_mm;
+        self.options = s.slice;
+        self.saved_settings = self.settings();
     }
 
     // --- document ---------------------------------------------------------
@@ -481,6 +519,12 @@ impl App {
                 if let Some(resin) = setup.resin {
                     app.resin = resin;
                 }
+                // After the printer, whose film would overwrite the saved peel stress.
+                let defaults = Settings {
+                    support: SupportParams::default().with_film(app.printer.film),
+                    ..Settings::default()
+                };
+                app.apply_settings(setup.settings.unwrap_or(defaults));
                 app.project_path = Some(path);
             }))
         });
@@ -503,6 +547,7 @@ impl App {
         let setup = Setup {
             printer: Some(self.printer.id.clone()),
             resin: Some(self.resin.clone()),
+            settings: Some(self.settings()),
         };
         let ctx = ui.clone();
         self.spawn(ui, "Saving project", move |_| {
@@ -528,6 +573,7 @@ impl App {
             project.save(&setup, &path, overwrite)?;
             Ok(Box::new(move |app: &mut App| {
                 app.unsaved = false;
+                app.saved_settings = setup.settings.unwrap_or_default();
                 app.notice = Some(Notice::Info(format!("Saved {}", path.display())));
                 app.project_path = Some(path);
                 if std::mem::take(&mut app.quit_after_save) {
@@ -539,7 +585,9 @@ impl App {
 
     /// Asks before the window closes over unsaved work.
     fn closing(&mut self, ctx: &Context) {
-        let work = (self.unsaved || self.draft.is_some()) && !self.project.items.is_empty();
+        let changed =
+            self.unsaved || self.draft.is_some() || self.settings() != self.saved_settings;
+        let work = changed && !self.project.items.is_empty();
         if work && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.ask_quit = true;
@@ -988,6 +1036,40 @@ mod tests {
     fn click(h: &mut Harness<'_, App>, label: &str) {
         h.get_by_label(label).click();
         wait(h);
+    }
+
+    #[test]
+    fn settings_survive_reopening_and_reset() {
+        let dir = std::env::temp_dir().join(format!("sslicer-gui-set-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.sslicer");
+        let mut h = Harness::builder()
+            .with_size([1280.0, 1600.0])
+            .build_ui_state(
+                |ui, app: &mut App| app.show(ui),
+                App::new(&Context::default()),
+            );
+        let app = h.state_mut();
+        app.edit(|p| Ok(p.add("cube", sslicer_core::cube(20.0), 0)));
+        app.step = Step::Prepare;
+        app.hollow.min_cavity_mm3 = 7.0;
+        app.params.sigma_film_kpa = 33.0;
+        app.project_path = Some(path.clone());
+        app.save_project(&Context::default(), false);
+        wait(&mut h);
+        assert!(h.state().settings() == h.state().saved_settings);
+
+        click(&mut h, "Hollow and drain holes");
+        click(&mut h, "Advanced hollowing");
+        click(&mut h, "Reset to defaults");
+        assert_eq!(h.state().hollow, HollowOptions::default());
+
+        h.state_mut().params = SupportParams::default();
+        h.state_mut().open_project(&Context::default(), path);
+        wait(&mut h);
+        assert_eq!(h.state().hollow.min_cavity_mm3, 7.0);
+        assert_eq!(h.state().params.sigma_film_kpa, 33.0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

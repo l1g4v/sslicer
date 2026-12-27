@@ -378,12 +378,12 @@ impl App {
             {
                 let m = &item.mesh;
                 let n = geom::normal(&m.triangles[tri].map(|v| m.vertices[v as usize]));
-                // Starts 1 mm outside and passes the wall by 1 mm.
+                // Starts 1 mm outside; automatic depth passes the wall by 1 mm.
                 let hole = DrainHole {
                     position: point + n,
                     direction: -n,
                     diameter: self.hollow.drain_diameter,
-                    depth: self.hollow.wall + 2.0,
+                    depth: self.hollow.drain_depth_mm.unwrap_or(self.hollow.wall + 2.0),
                 };
                 self.edit(|p| p.drill(id, hole));
                 self.selected = Some(id);

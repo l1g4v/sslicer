@@ -74,6 +74,12 @@ pub struct SupportParams {
     pub z_lift_mm: f32,
     pub clearance_mm: f32,
     pub allow_part_landing: bool,
+    /// Horizontal distance at which tree shafts merge and get braced.
+    pub merge_distance_mm: f32,
+    /// Longest a lattice tip branch may reach sideways to a node.
+    pub branch_max_mm: f32,
+    /// How far a contact head may tilt from straight down.
+    pub head_max_tilt_deg: f32,
     /// Peel stress of the film, kPa.
     pub sigma_film_kpa: f32,
     /// Tip holding stress, MPa.
@@ -120,6 +126,9 @@ impl SupportParams {
             z_lift_mm: 5.0,
             clearance_mm: 0.5,
             allow_part_landing: false,
+            merge_distance_mm: 10.0,
+            branch_max_mm: 10.0,
+            head_max_tilt_deg: 60.0,
             sigma_film_kpa: 25.0,
             tau_tip_mpa: 4.0,
             safety_factor: 1.0,
@@ -219,6 +228,9 @@ impl SupportParams {
             ("base_slot_angle_deg", self.base_slot_angle_deg, 5.0, 90.0),
             ("z_lift_mm", self.z_lift_mm, 0.0, 200.0),
             ("clearance_mm", self.clearance_mm, 0.0, 10.0),
+            ("merge_distance_mm", self.merge_distance_mm, 1.0, 100.0),
+            ("branch_max_mm", self.branch_max_mm, 1.0, 100.0),
+            ("head_max_tilt_deg", self.head_max_tilt_deg, 0.0, 90.0),
             ("sigma_film_kpa", self.sigma_film_kpa, 0.0, 1000.0),
             ("safety_factor", self.safety_factor, 0.0, 100.0),
             ("layer_height_mm", self.layer_height_mm, 0.01, 1.0),

@@ -246,7 +246,7 @@ fn orient_avoids_suction_cups() {
         }],
     )
     .unwrap();
-    let top = auto_orient(&cup).unwrap();
+    let top = auto_orient(&cup, &Default::default()).unwrap();
     assert!(top[0].suction_area < 1.0, "{:?}", top[0]);
     assert!(!top.is_empty() && top.len() <= 5);
     assert!(top.windows(2).all(|w| w[0].score <= w[1].score));

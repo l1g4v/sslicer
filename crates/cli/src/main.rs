@@ -342,6 +342,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     voxel,
                     drain_diameter,
                     drain_holes,
+                    ..HollowOptions::default()
                 },
             )?;
             export_stl(&result.mesh, &out)?;

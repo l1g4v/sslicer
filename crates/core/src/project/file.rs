@@ -8,7 +8,7 @@ use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use zip::write::{SimpleFileOptions, ZipWriter};
 
-use super::{Item, Project, bad};
+use super::{Item, Project, Settings, bad};
 use crate::error::{Error, MAX_FILE_SIZE, Result};
 use crate::export::{check_target, write_atomic};
 use crate::mesh::Mesh;
@@ -26,6 +26,9 @@ pub struct Setup {
     pub printer: Option<String>,
     /// Resin profile with any changes made to it.
     pub resin: Option<Resin>,
+    /// Modifier options; absent in older projects.
+    #[serde(default)]
+    pub settings: Option<Settings>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -89,6 +92,9 @@ impl Project {
     /// Saves everything needed to go on later.
     pub fn save(&self, setup: &Setup, path: &Path, overwrite: bool) -> Result<()> {
         check_target(path, overwrite)?;
+        if let Some(s) = &setup.settings {
+            s.validate().map_err(bad)?;
+        }
         let head = Head {
             version: VERSION,
             setup: setup.clone(),
@@ -145,6 +151,9 @@ impl Project {
         }
         if let Some(resin) = &head.setup.resin {
             resin.validate().map_err(|e| broken(&e))?;
+        }
+        if let Some(s) = &head.setup.settings {
+            s.validate().map_err(|e| broken(&e))?;
         }
         let mut project = Project::default();
         let count = head.parts.len();

@@ -2,13 +2,55 @@
 
 use glam::{Quat, Vec3};
 use manifold3d::{CrossSection, Manifold};
+use serde::{Deserialize, Serialize};
 
 use super::{solid, to_mesh};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::mesh::Mesh;
 
-/// Score weights: support area, peak layer area, height, suction cup area.
-pub const WEIGHTS: [f32; 4] = [0.35, 0.35, 0.15, 0.15];
+/// How much each measure counts in the score; only the ratios matter.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OrientWeights {
+    pub support_area: f32,
+    pub peak_area: f32,
+    pub height: f32,
+    pub suction_area: f32,
+}
+
+impl Default for OrientWeights {
+    fn default() -> Self {
+        OrientWeights {
+            support_area: 0.35,
+            peak_area: 0.35,
+            height: 0.15,
+            suction_area: 0.15,
+        }
+    }
+}
+
+impl OrientWeights {
+    fn array(&self) -> [f32; 4] {
+        [
+            self.support_area,
+            self.peak_area,
+            self.height,
+            self.suction_area,
+        ]
+    }
+
+    /// Checks the weights, returning a clear message for bad input.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        let w = self.array();
+        if !w.iter().all(|v| (0.0..=1.0).contains(v)) {
+            return Err("orientation weights must be between 0 and 1".into());
+        }
+        if w.iter().all(|&v| v == 0.0) {
+            return Err("at least one orientation weight must be above 0".into());
+        }
+        Ok(())
+    }
+}
 
 /// One scored orientation; lower `score` is better.
 #[derive(Debug, Clone, Copy)]
@@ -28,7 +70,8 @@ pub struct Orientation {
 }
 
 /// Returns up to five orientations, best first.
-pub fn auto_orient(mesh: &Mesh) -> Result<Vec<Orientation>> {
+pub fn auto_orient(mesh: &Mesh, weights: &OrientWeights) -> Result<Vec<Orientation>> {
+    weights.validate().map_err(Error::Prep)?;
     let full = solid(mesh)?;
     let diag = mesh.bounds().map_or(1.0, |b| b.size().length());
     let small = full.simplify(f64::from(diag) * 0.002);
@@ -63,7 +106,7 @@ pub fn auto_orient(mesh: &Mesh) -> Result<Vec<Orientation>> {
         o.score = metrics(o)
             .iter()
             .zip(max)
-            .zip(WEIGHTS)
+            .zip(weights.array())
             .map(|((v, m), w)| w * v / m)
             .sum();
     }

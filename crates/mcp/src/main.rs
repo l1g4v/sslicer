@@ -22,9 +22,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sslicer_core::prep::history::History;
 use sslicer_core::prep::hollow::{DrainHole, HollowOptions};
+use sslicer_core::prep::orient::OrientWeights;
+use sslicer_core::prep::repair::RepairOptions;
 use sslicer_core::prep::split::{PegOptions, SplitOptions, SplitPlan};
 use sslicer_core::prep::volume;
-use sslicer_core::project::{EXTENSION, Item, Project, Setup, Sliced};
+use sslicer_core::project::{EXTENSION, Item, Project, Settings, Setup, Sliced};
 use sslicer_core::support::{self, Region, SupportParams, geom};
 use sslicer_core::{Device, JobCtx, Mesh, Printer, Resin, SliceOptions, Transform, profile};
 use tokio::sync::Mutex;
@@ -54,6 +56,8 @@ struct State {
 struct Server {
     state: Arc<Mutex<State>>,
     sandbox: Arc<Sandbox>,
+    /// Modifier settings of the opened project, written back on save.
+    settings: Arc<std::sync::Mutex<Option<Settings>>>,
 }
 
 type ToolResult = Result<CallToolResult, ErrorData>;
@@ -605,11 +609,18 @@ impl Server {
         };
         if a.preview {
             let project = self.state.lock().await.project.clone();
-            let all = blocking(&rc, move |_| project.orientations(a.part).map_err(text)).await;
+            let all = blocking(&rc, move |_| {
+                project
+                    .orientations(a.part, &OrientWeights::default())
+                    .map_err(text)
+            })
+            .await;
             return reply(all.map(|all| json!({ "candidates": list(&all) })));
         }
         self.edit(&rc, move |p| {
-            let all = p.orientations(a.part).map_err(text)?;
+            let all = p
+                .orientations(a.part, &OrientWeights::default())
+                .map_err(text)?;
             let pick = all
                 .get(a.choice)
                 .ok_or_else(|| format!("choice must be below {}", all.len()))?;
@@ -642,7 +653,7 @@ impl Server {
         rc: RequestContext<RoleServer>,
     ) -> ToolResult {
         self.edit(&rc, move |p| {
-            let r = p.repair(a.part).map_err(text)?;
+            let r = p.repair(a.part, &RepairOptions::default()).map_err(text)?;
             Ok(json!({
                 "vertices_merged": r.welded,
                 "faces_removed": r.dropped,
@@ -667,6 +678,7 @@ impl Server {
                 voxel: a.voxel_mm,
                 drain_diameter: a.drain_diameter_mm.unwrap_or(d.drain_diameter),
                 drain_holes: a.drain_holes.unwrap_or(d.drain_holes),
+                ..d
             };
             let in_range = (0.2..=50.0).contains(&opts.wall)
                 && opts.voxel.is_none_or(|v| (0.05..=10.0).contains(&v))
@@ -1045,6 +1057,7 @@ impl Server {
                 resin: (a.resin.as_deref())
                     .map(|r| find_resin(Some(r)))
                     .transpose()?,
+                settings: self.settings.lock().map_err(text)?.clone(),
             };
             Ok((path, setup))
         };
@@ -1071,8 +1084,10 @@ impl Server {
             Ok(path) => path,
             Err(e) => return reply(Err(e)),
         };
+        let settings = self.settings.clone();
         self.edit(&rc, move |p| {
             let (project, setup) = Project::open(&path).map_err(text)?;
+            *settings.lock().map_err(text)? = setup.settings;
             *p = project;
             Ok(json!({ "printer": setup.printer, "resin": setup.resin.map(|r| r.name) }))
         })
@@ -1133,6 +1148,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let server = Server {
         state: Arc::default(),
         sandbox: Arc::new(sandbox),
+        settings: Default::default(),
     };
     server.serve(transport::stdio()).await?.waiting().await?;
     Ok(())

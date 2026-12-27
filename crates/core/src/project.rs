@@ -7,6 +7,7 @@
 //! success, which also gives snapshot undo.
 
 mod file;
+mod settings;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -20,7 +21,7 @@ use crate::mesh::import::import_scene;
 use crate::mesh::{Aabb, Mesh};
 use crate::prep::arrange::arrange;
 use crate::prep::hollow::{DrainHole, HollowOptions, drill, hollow};
-use crate::prep::orient::{Orientation, auto_orient};
+use crate::prep::orient::{OrientWeights, Orientation, auto_orient};
 use crate::prep::repair::{RepairOptions, RepairReport, repair};
 use crate::prep::split::{SplitOptions, SplitPlan, apply_split, plan_split};
 use crate::prep::{edge_defects, volume};
@@ -32,6 +33,7 @@ use crate::support::{find_cups, find_islands};
 use crate::support::{geom, lift, validate};
 
 pub use file::{EXTENSION, Setup};
+pub use settings::Settings;
 
 /// Generated supports of one part.
 #[derive(Debug, Clone)]
@@ -270,8 +272,8 @@ impl Project {
     }
 
     /// Scored orientations for a part, best first.
-    pub fn orientations(&self, id: u32) -> Result<Vec<Orientation>> {
-        auto_orient(&self.get(id)?.mesh)
+    pub fn orientations(&self, id: u32, weights: &OrientWeights) -> Result<Vec<Orientation>> {
+        auto_orient(&self.get(id)?.mesh, weights)
     }
 
     /// Applies a rotation, e.g. from [`Project::orientations`].
@@ -319,9 +321,10 @@ impl Project {
     }
 
     /// Basic mesh repair.
-    pub fn repair(&mut self, id: u32) -> Result<RepairReport> {
+    pub fn repair(&mut self, id: u32, opts: &RepairOptions) -> Result<RepairReport> {
+        opts.validate().map_err(Error::Prep)?;
         let item = self.get_mut(id)?;
-        let (mesh, report) = repair(&item.mesh, &RepairOptions::default())?;
+        let (mesh, report) = repair(&item.mesh, opts)?;
         item.set_mesh(mesh);
         Ok(report)
     }

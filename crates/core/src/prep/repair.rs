@@ -4,13 +4,15 @@
 use std::collections::{HashMap, HashSet};
 
 use glam::{IVec3, Vec3};
+use serde::{Deserialize, Serialize};
 
 use super::{edge_defects, inside, shells, submesh, volume};
 use crate::error::{Error, Result};
 use crate::mesh::Mesh;
 
 /// Repair parameters.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RepairOptions {
     /// Vertices closer than this (mm) are merged.
     pub weld: f32,
@@ -24,6 +26,19 @@ impl Default for RepairOptions {
             weld: 1e-4,
             max_hole_edges: 64,
         }
+    }
+}
+
+impl RepairOptions {
+    /// Checks the parameters, returning a clear message for bad input.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if !self.weld.is_finite() || !(0.000_001..=1.0).contains(&self.weld) {
+            return Err("weld tolerance must be between 0.000001 and 1 mm".into());
+        }
+        if !(3..=1000).contains(&self.max_hole_edges) {
+            return Err("max hole edges must be between 3 and 1000".into());
+        }
+        Ok(())
     }
 }
 

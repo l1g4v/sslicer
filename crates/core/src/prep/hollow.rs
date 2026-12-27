@@ -3,13 +3,37 @@
 use glam::{DVec3, Vec3};
 use manifold3d::Manifold;
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use super::{rod, shells, solid, to_mesh};
 use crate::error::{Error, Result};
 use crate::mesh::Mesh;
 
+/// Internal lattice placed inside a hollow cavity.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InfillOptions {
+    /// Add struts inside the cavity. Off by default, so the cavity stays empty.
+    pub enabled: bool,
+    /// Distance between struts in mm (cell size of the lattice).
+    pub spacing_mm: f32,
+    /// Strut thickness in mm.
+    pub strut_diameter_mm: f32,
+}
+
+impl Default for InfillOptions {
+    fn default() -> Self {
+        InfillOptions {
+            enabled: false,
+            spacing_mm: 8.0,
+            strut_diameter_mm: 1.2,
+        }
+    }
+}
+
 /// Hollowing parameters.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HollowOptions {
     /// Wall thickness in mm.
     pub wall: f32,
@@ -20,6 +44,13 @@ pub struct HollowOptions {
     pub drain_diameter: f32,
     /// Automatic drain holes per cavity (0 disables; lowest point first).
     pub drain_holes: usize,
+    /// Fixed drain-hole depth in mm. `None` computes it from the cavity, adding
+    /// a 2 mm overshoot on each side so the hole always breaks through.
+    pub drain_depth_mm: Option<f32>,
+    /// Cavities smaller than this (mm³) are ignored.
+    pub min_cavity_mm3: f32,
+    /// Internal lattice inside the cavity.
+    pub infill: InfillOptions,
 }
 
 impl Default for HollowOptions {
@@ -29,7 +60,45 @@ impl Default for HollowOptions {
             voxel: None,
             drain_diameter: 3.0,
             drain_holes: 2,
+            drain_depth_mm: None,
+            min_cavity_mm3: 1.0,
+            infill: InfillOptions::default(),
         }
+    }
+}
+
+impl HollowOptions {
+    /// Checks the parameters, returning a clear message for bad input.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        let range = |name: &str, v: f32, lo: f32, hi: f32| -> std::result::Result<(), String> {
+            if !v.is_finite() || !(lo..=hi).contains(&v) {
+                return Err(format!("{name} must be between {lo} and {hi} mm"));
+            }
+            Ok(())
+        };
+        range("wall", self.wall, 0.2, 50.0)?;
+        if let Some(v) = self.voxel {
+            range("voxel", v, 0.05, 10.0)?;
+            if v > self.wall {
+                return Err("voxel must not be larger than the wall".into());
+            }
+        }
+        range("drain diameter", self.drain_diameter, 0.5, 50.0)?;
+        if self.drain_holes > 10 {
+            return Err("drain holes must be 0 to 10 per cavity".into());
+        }
+        if let Some(d) = self.drain_depth_mm {
+            range("drain depth", d, 0.5, 200.0)?;
+        }
+        range("minimum cavity", self.min_cavity_mm3, 0.0, 10000.0)?;
+        if self.infill.enabled {
+            range("infill spacing", self.infill.spacing_mm, 1.0, 50.0)?;
+            range("infill strut", self.infill.strut_diameter_mm, 0.2, 10.0)?;
+            if self.infill.strut_diameter_mm >= self.infill.spacing_mm {
+                return Err("infill strut must be thinner than the spacing".into());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -59,14 +128,7 @@ pub struct Hollowed {
 
 /// Hollows `mesh` and cuts drain holes.
 pub fn hollow(mesh: &Mesh, opts: &HollowOptions) -> Result<Hollowed> {
-    if !(opts.wall > 0.0 && opts.wall.is_finite())
-        || opts.voxel.is_some_and(|v| v.is_nan() || v <= 0.0)
-    {
-        return Err(Error::Prep("wall and voxel must be positive".into()));
-    }
-    if opts.drain_holes > 0 && !(opts.drain_diameter > 0.0 && opts.drain_diameter.is_finite()) {
-        return Err(Error::Prep("drain diameter must be positive".into()));
-    }
+    opts.validate().map_err(Error::Prep)?;
     let model = solid(mesh)?;
     let field = Field::new(mesh, opts)?;
     let h = f64::from(field.h);
@@ -82,7 +144,7 @@ pub fn hollow(mesh: &Mesh, opts: &HollowOptions) -> Result<Hollowed> {
     let cavities: Vec<Manifold> = cavity
         .decompose()
         .into_iter()
-        .filter(|c| c.volume() >= 1.0)
+        .filter(|c| c.volume() >= f64::from(opts.min_cavity_mm3))
         .collect();
     if cavities.is_empty() {
         return Err(Error::Prep(format!(
@@ -94,18 +156,26 @@ pub fn hollow(mesh: &Mesh, opts: &HollowOptions) -> Result<Hollowed> {
     for c in &cavities {
         shell = shell.difference(c);
     }
+    if opts.infill.enabled {
+        let lattice: Vec<Manifold> = cavities
+            .iter()
+            .map(|c| infill_lattice(c, &opts.infill))
+            .collect::<Result<_>>()?;
+        shell = shell.union(&Manifold::batch_union(&lattice));
+    }
     let meshes: Vec<Mesh> = cavities.iter().map(to_mesh).collect();
     let mut holes = Vec::new();
     for c in &meshes {
         for p in drain_targets(c, opts.drain_holes, field.h) {
             let q = closest_on_surface(mesh, p);
             let direction = (p - q).normalize_or(Vec3::Z);
-            // 1 mm overshoot on both sides.
+            // Auto depth breaks 1 mm through on both sides; a fixed depth is used as given.
+            let depth = opts.drain_depth_mm.unwrap_or(p.distance(q) + 2.0);
             holes.push(DrainHole {
                 position: q - direction,
                 direction,
                 diameter: opts.drain_diameter,
-                depth: p.distance(q) + 2.0,
+                depth,
             });
         }
     }
@@ -121,6 +191,62 @@ pub fn hollow(mesh: &Mesh, opts: &HollowOptions) -> Result<Hollowed> {
         cavities: meshes,
         holes,
     })
+}
+
+/// A lattice of struts clipped to one cavity: rods along all three axes at the
+/// infill spacing, so every strut meets the cavity wall or another strut.
+fn infill_lattice(cavity: &Manifold, infill: &InfillOptions) -> Result<Manifold> {
+    let Some(bb) = cavity.bounding_box() else {
+        return Ok(Manifold::empty());
+    };
+    let (min, max) = (bb.min(), bb.max());
+    let span = |a: f64, b: f64| (b - a).max(1e-6);
+    let size = [
+        span(min[0], max[0]),
+        span(min[1], max[1]),
+        span(min[2], max[2]),
+    ];
+    // ponytail: at most 32 cells per axis (rod count grows with the square).
+    let finest = size.iter().copied().fold(0.0, f64::max) / 32.0;
+    let spacing = f64::from(infill.spacing_mm);
+    if spacing < finest {
+        return Err(Error::Prep(format!(
+            "infill spacing is too small for this part; use at least {:.1} mm",
+            (finest * 10.0).ceil() / 10.0
+        )));
+    }
+    let r = f64::from(infill.strut_diameter_mm) / 2.0;
+    let grid = |a: f64, b: f64| {
+        let mut v = Vec::new();
+        let mut x = a;
+        while x <= b + 1e-9 {
+            v.push(x);
+            x += spacing;
+        }
+        v
+    };
+    let (xs, ys, zs) = (
+        grid(min[0], max[0]),
+        grid(min[1], max[1]),
+        grid(min[2], max[2]),
+    );
+    let mut rods = Vec::new();
+    for &x in &xs {
+        for &y in &ys {
+            rods.push(rod([x, y, min[2]].into(), [x, y, max[2]].into(), r));
+        }
+    }
+    for &x in &xs {
+        for &z in &zs {
+            rods.push(rod([x, min[1], z].into(), [x, max[1], z].into(), r));
+        }
+    }
+    for &y in &ys {
+        for &z in &zs {
+            rods.push(rod([min[0], y, z].into(), [max[0], y, z].into(), r));
+        }
+    }
+    Ok(cavity.intersection(&Manifold::batch_union(&rods)))
 }
 
 /// Subtracts the given holes from `mesh` (also used for manual drain holes).

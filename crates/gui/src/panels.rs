@@ -8,7 +8,11 @@ use eframe::egui::{
     Slider, Stroke, TextEdit, Ui,
 };
 use glam::{EulerRot, Quat, Vec3};
-use sslicer_core::prep::split::{PegOptions, SplitOptions};
+use sslicer_core::prep::hollow::HollowOptions;
+use sslicer_core::prep::orient::OrientWeights;
+use sslicer_core::prep::repair::RepairOptions;
+use sslicer_core::prep::split::{PegOptions, SplitSettings};
+use sslicer_core::project::Settings;
 use sslicer_core::support::{Cross, Mode, Preset, SupportParams};
 use sslicer_core::{Device, SliceGrid, Transform, profile};
 
@@ -45,6 +49,68 @@ fn number(ui: &mut Ui, label: &str, v: &mut f32, lo: f32, hi: f32, unit: &str) -
         .changed();
     ui.end_row();
     changed
+}
+
+/// [`number`] with a tooltip on its label.
+fn help_number(
+    ui: &mut Ui,
+    label: &str,
+    help: &str,
+    v: &mut f32,
+    lo: f32,
+    hi: f32,
+    unit: &str,
+) -> bool {
+    let l = ui.label(label).on_hover_text(help);
+    let speed = ((hi - lo) / 400.0).clamp(0.005, 0.5);
+    let changed = ui
+        .add(
+            DragValue::new(v)
+                .range(lo..=hi)
+                .speed(speed)
+                .max_decimals(3)
+                .suffix(unit.to_string()),
+        )
+        .on_hover_text(help)
+        .labelled_by(l.id)
+        .changed();
+    ui.end_row();
+    changed
+}
+
+/// A length that is automatic until ticked; `start` is the value it begins at.
+fn optional(
+    ui: &mut Ui,
+    label: &str,
+    help: &str,
+    v: &mut Option<f32>,
+    start: f32,
+    lo: f32,
+    hi: f32,
+) {
+    let l = ui.label(label).on_hover_text(help);
+    ui.horizontal(|ui| {
+        let mut set = v.is_some();
+        if ui.checkbox(&mut set, "").labelled_by(l.id).changed() {
+            *v = set.then_some(start);
+        }
+        match v {
+            Some(v) => {
+                ui.add(
+                    DragValue::new(v)
+                        .range(lo..=hi)
+                        .speed(0.05)
+                        .max_decimals(3)
+                        .suffix(" mm"),
+                )
+                .on_hover_text(help);
+            }
+            None => {
+                ui.weak("automatic");
+            }
+        }
+    });
+    ui.end_row();
 }
 
 /// A number that reports its new value once, when dragging or typing ends, so an
@@ -374,18 +440,37 @@ impl App {
                 .clicked()
             {
                 let printer = self.printer.clone();
-                self.edit(|p| p.arrange(&printer, 5.0));
+                let gap = self.arrange_gap;
+                self.edit(|p| p.arrange(&printer, gap));
+            }
+        });
+        ui.collapsing("Advanced arranging", |ui| {
+            Grid::new("arrange").num_columns(2).show(ui, |ui| {
+                help_number(
+                    ui,
+                    "Gap",
+                    "Space left between parts by Arrange",
+                    &mut self.arrange_gap,
+                    0.0,
+                    100.0,
+                    " mm",
+                );
+            });
+            if ui.button("Reset to defaults").clicked() {
+                self.arrange_gap = Settings::default().arrange_gap_mm;
             }
         });
         let Some(item) = self.item() else { return };
         let (broken, supported) = (item.defects != (0, 0), item.supports.is_some());
         if broken {
             ui.colored_label(WARN, "The surface has gaps or loose edges.");
+            ui.collapsing("Advanced repair", |ui| self.repair_params(ui));
             if ui.button("Repair").clicked() {
+                let opts = self.repair;
                 self.spawn_edit(
                     ctx,
                     "Repairing",
-                    move |p| p.repair(id),
+                    move |p| p.repair(id, &opts),
                     |app, r| {
                         app.notice = Some(Notice::Info(format!(
                             "Repaired: {} points merged, {} faces removed, {} flipped, {} holes \
@@ -439,6 +524,10 @@ impl App {
                     .labelled_by(l.id);
                 ui.end_row();
             });
+            ui.collapsing("Advanced hollowing", |ui| self.hollow_params(ui));
+            if let Err(e) = self.hollow.validate() {
+                ui.colored_label(BAD, e);
+            }
             if self.hollow.drain_holes == 0 {
                 ui.colored_label(WARN, "Without holes, liquid resin stays trapped inside.");
             }
@@ -524,14 +613,49 @@ impl App {
             let [x, y, z] = r.map(f32::to_radians);
             self.edit(|p| p.rotate(id, Quat::from_euler(EulerRot::XYZEx, x, y, z)));
         }
+        ui.collapsing("Advanced orientation", |ui| {
+            let before = self.orient;
+            let w = &mut self.orient;
+            Grid::new("orient").num_columns(2).show(ui, |ui| {
+                for (label, help, v) in [
+                    (
+                        "Less support",
+                        "Weight of the overhanging area",
+                        &mut w.support_area,
+                    ),
+                    (
+                        "Less peel",
+                        "Weight of the largest cross-section",
+                        &mut w.peak_area,
+                    ),
+                    ("Lower height", "Weight of the print height", &mut w.height),
+                    (
+                        "Less suction",
+                        "Weight of the trapped area",
+                        &mut w.suction_area,
+                    ),
+                ] {
+                    help_number(ui, label, help, v, 0.0, 1.0, "");
+                }
+            });
+            if ui.button("Reset to defaults").clicked() {
+                *w = OrientWeights::default();
+            }
+            if let Err(e) = w.validate() {
+                ui.colored_label(BAD, e);
+            }
+            if *w != before {
+                self.orientations = None;
+            }
+        });
         if ui
             .button("Find a good orientation")
             .on_hover_text("Less support area and smaller layers")
             .clicked()
         {
-            let project = self.project.clone();
+            let (project, weights) = (self.project.clone(), self.orient);
             self.spawn(ctx, "Comparing orientations", move |_| {
-                let all = project.orientations(id)?;
+                let all = project.orientations(id, &weights)?;
                 Ok(Box::new(move |app: &mut App| {
                     app.orientations = Some((id, all));
                 }))
@@ -594,19 +718,186 @@ impl App {
         });
     }
 
+    fn hollow_params(&mut self, ui: &mut Ui) {
+        let h = &mut self.hollow;
+        Grid::new("hollow-advanced").num_columns(2).show(ui, |ui| {
+            optional(
+                ui,
+                "Precision (voxel)",
+                "Cell size of the cavity surface; smaller is finer and slower",
+                &mut h.voxel,
+                (h.wall / 4.0).min(0.5),
+                0.05,
+                10.0,
+            );
+            optional(
+                ui,
+                "Hole depth",
+                "Length of each drain hole; automatic breaks through the wall",
+                &mut h.drain_depth_mm,
+                h.wall + 2.0,
+                0.5,
+                200.0,
+            );
+            help_number(
+                ui,
+                "Smallest cavity",
+                "Hollows with less volume than this stay solid",
+                &mut h.min_cavity_mm3,
+                0.0,
+                10000.0,
+                " mm³",
+            );
+            let l = ui.label("Infill");
+            ui.checkbox(&mut h.infill.enabled, "Struts in the cavity")
+                .on_hover_text("A lattice along all three axes that stiffens the shell")
+                .labelled_by(l.id);
+            ui.end_row();
+            if h.infill.enabled {
+                help_number(
+                    ui,
+                    "Infill spacing",
+                    "Distance between struts",
+                    &mut h.infill.spacing_mm,
+                    1.0,
+                    50.0,
+                    " mm",
+                );
+                help_number(
+                    ui,
+                    "Strut width",
+                    "Thickness of each strut; below the spacing",
+                    &mut h.infill.strut_diameter_mm,
+                    0.2,
+                    10.0,
+                    " mm",
+                );
+            }
+        });
+        if ui.button("Reset to defaults").clicked() {
+            *h = HollowOptions::default();
+        }
+    }
+
+    fn repair_params(&mut self, ui: &mut Ui) {
+        let r = &mut self.repair;
+        Grid::new("repair").num_columns(2).show(ui, |ui| {
+            let l = ui.label("Merge distance");
+            ui.add(
+                DragValue::new(&mut r.weld)
+                    .range(0.000_001..=1.0)
+                    .speed(0.0005)
+                    .max_decimals(6)
+                    .suffix(" mm"),
+            )
+            .on_hover_text("Points closer than this become one")
+            .labelled_by(l.id);
+            ui.end_row();
+            let l = ui.label("Largest hole");
+            ui.add(
+                DragValue::new(&mut r.max_hole_edges)
+                    .range(3..=1000)
+                    .suffix(" edges"),
+            )
+            .on_hover_text("Holes with a longer outline are left open")
+            .labelled_by(l.id);
+            ui.end_row();
+        });
+        if ui.button("Reset to defaults").clicked() {
+            *r = RepairOptions::default();
+        }
+    }
+
+    fn split_params(&mut self, ui: &mut Ui) {
+        let s = &mut self.split;
+        let before = s.clone();
+        Grid::new("split").num_columns(2).show(ui, |ui| {
+            help_number(
+                ui,
+                "Margin",
+                "Room kept free on every side of the build volume",
+                &mut s.margin_mm,
+                0.0,
+                50.0,
+                " mm",
+            );
+            help_number(
+                ui,
+                "Thinnest section",
+                "No cut may leave a region thinner than this",
+                &mut s.min_section_mm,
+                0.5,
+                50.0,
+                " mm",
+            );
+            let l = ui.label("Most pieces");
+            ui.add(DragValue::new(&mut s.max_parts).range(1..=256))
+                .on_hover_text("Planning gives up beyond this many")
+                .labelled_by(l.id);
+            ui.end_row();
+            if let Some(p) = &mut s.pegs {
+                for (label, help, v, lo) in [
+                    ("Peg width", "Diameter of each peg", &mut p.diameter, 0.5),
+                    (
+                        "Peg length",
+                        "Length beyond the cut face",
+                        &mut p.length,
+                        0.5,
+                    ),
+                    (
+                        "Peg clearance",
+                        "Gap per side between peg and socket",
+                        &mut p.clearance,
+                        0.0,
+                    ),
+                ] {
+                    let l = ui.label(label);
+                    ui.add(
+                        DragValue::new(v)
+                            .range(lo..=if lo == 0.0 { 2.0 } else { 50.0 })
+                            .speed(0.02)
+                            .suffix(" mm"),
+                    )
+                    .on_hover_text(help)
+                    .labelled_by(l.id);
+                    ui.end_row();
+                }
+            }
+        });
+        if ui.button("Reset to defaults").clicked() {
+            let pegs = s.pegs.map(|_| PegOptions::default());
+            *s = SplitSettings {
+                pegs,
+                ..SplitSettings::default()
+            };
+        }
+        // A planned cut no longer matches changed settings.
+        if *s != before {
+            self.plan = None;
+        }
+    }
+
     fn split_fields(&mut self, ui: &mut Ui, ctx: &Context, id: u32, outside: bool) {
         if outside {
             ui.colored_label(WARN, "This part is larger than the build volume.");
         } else {
             ui.weak("The part fits, so no cuts are needed.");
         }
-        ui.checkbox(&mut self.pegs, "Add alignment pegs");
+        let mut pegs = self.split.pegs.is_some();
+        if ui.checkbox(&mut pegs, "Add alignment pegs").changed() {
+            self.split.pegs = pegs.then(PegOptions::default);
+            self.plan = None;
+        }
+        ui.collapsing("Advanced splitting", |ui| self.split_params(ui));
         if ui
             .add_enabled(outside, Button::new("Preview cuts"))
             .clicked()
         {
-            let mut opts = SplitOptions::new(self.printer.volume_mm);
-            opts.pegs = self.pegs.then(PegOptions::default);
+            if let Err(e) = self.split.validate() {
+                self.notice = Some(Notice::Error(e));
+                return;
+            }
+            let opts = self.split.to_options(self.printer.volume_mm);
             let project = self.project.clone();
             self.spawn(ctx, "Planning cuts", move |_| {
                 let plan = project.plan_split(id, &opts)?;
@@ -635,13 +926,13 @@ impl App {
             discard = ui.button("Discard").clicked();
         });
         if apply && let Some((id, plan, _)) = self.plan.take() {
-            let printer = self.printer.clone();
+            let (printer, gap) = (self.printer.clone(), self.arrange_gap);
             self.spawn_edit(
                 ctx,
                 "Splitting",
                 move |p| {
                     p.apply_split(id, &plan)?;
-                    p.arrange(&printer, 5.0)
+                    p.arrange(&printer, gap)
                 },
                 |app, plates| {
                     app.show_plate(0);
@@ -835,6 +1126,8 @@ impl App {
 
     fn support_params(&mut self, ui: &mut Ui) {
         let p = &mut self.params;
+        // Lattice settings do nothing for trees and bars, so hide them there.
+        let lattice = matches!(p.mode, Mode::Auto | Mode::Lattice);
         Grid::new("support").num_columns(2).show(ui, |ui| {
             let l = ui.label("Bar bracing");
             ComboBox::from_id_salt("cross")
@@ -853,87 +1146,290 @@ impl App {
                 .response
                 .labelled_by(l.id);
             ui.end_row();
-            number(ui, "Lift", &mut p.z_lift_mm, 0.0, 50.0, " mm");
-            number(
+            help_number(
+                ui,
+                "Lift",
+                "Gap between the plate and the part",
+                &mut p.z_lift_mm,
+                0.0,
+                50.0,
+                " mm",
+            );
+            help_number(
                 ui,
                 "Overhang angle",
+                "Faces flatter than this get supports",
                 &mut p.critical_angle_deg,
                 5.0,
                 85.0,
                 "°",
             );
-            number(
+            help_number(
                 ui,
                 "Contact spacing",
+                "Distance between contacts on overhangs",
                 &mut p.anchor_distance_mm,
                 0.5,
                 10.0,
                 " mm",
             );
-            number(
+            help_number(
                 ui,
                 "Edge spacing",
+                "Distance between contacts along edges",
                 &mut p.border_anchor_distance_mm,
                 0.5,
                 10.0,
                 " mm",
             );
-            number(
+            help_number(
                 ui,
                 "Lowest spacing",
+                "Distance between contacts where the print starts",
                 &mut p.lowest_anchor_distance_mm,
                 0.3,
                 10.0,
                 " mm",
             );
-            number(
+            help_number(
                 ui,
                 "Lowest zone",
+                "Height treated as where the print starts",
                 &mut p.reinforce_height_mm,
                 0.0,
                 20.0,
                 " mm",
             );
-            number(ui, "Contact width", &mut p.tip_diameter_mm, 0.1, 2.0, " mm");
-            number(ui, "Contact depth", &mut p.tip_depth_mm, 0.0, 1.0, " mm");
-            number(ui, "Tip length", &mut p.tip_length_mm, 0.5, 10.0, " mm");
-            number(
+            help_number(
+                ui,
+                "Contact width",
+                "Tip diameter at the part",
+                &mut p.tip_diameter_mm,
+                0.1,
+                2.0,
+                " mm",
+            );
+            help_number(
+                ui,
+                "Contact depth",
+                "How far the tip sinks into the part",
+                &mut p.tip_depth_mm,
+                0.0,
+                1.0,
+                " mm",
+            );
+            help_number(
+                ui,
+                "Tip length",
+                "Length of the tapered tip",
+                &mut p.tip_length_mm,
+                0.5,
+                10.0,
+                " mm",
+            );
+            help_number(
                 ui,
                 "Tip base width",
+                "Tip diameter where it meets the bar",
                 &mut p.tip_base_diameter_mm,
                 0.2,
                 5.0,
                 " mm",
             );
-            number(ui, "Contact ball", &mut p.ball_diameter_mm, 0.0, 3.0, " mm");
-            number(ui, "Bar width", &mut p.strut_diameter_mm, 0.3, 6.0, " mm");
-            number(
+            help_number(
                 ui,
-                "Lattice cell",
-                &mut p.diamond_width_mm,
-                4.0,
-                40.0,
+                "Contact ball",
+                "Ball at the contact; 0 = none",
+                &mut p.ball_diameter_mm,
+                0.0,
+                3.0,
                 " mm",
             );
-            number(
+            help_number(
                 ui,
-                "Lattice angle",
-                &mut p.diamond_angle_deg,
-                30.0,
-                80.0,
+                "Bar width",
+                "Pillar diameter",
+                &mut p.strut_diameter_mm,
+                0.3,
+                6.0,
+                " mm",
+            );
+            if lattice {
+                help_number(
+                    ui,
+                    "Lattice cell",
+                    "Width of one lattice diamond",
+                    &mut p.diamond_width_mm,
+                    4.0,
+                    40.0,
+                    " mm",
+                );
+            }
+            if lattice {
+                help_number(
+                    ui,
+                    "Lattice angle",
+                    "Slope of the lattice diagonals",
+                    &mut p.diamond_angle_deg,
+                    30.0,
+                    80.0,
+                    "°",
+                );
+            }
+            help_number(
+                ui,
+                "Foot radius",
+                "Base size of each pillar",
+                &mut p.foot_radius_mm,
+                0.2,
+                10.0,
+                " mm",
+            );
+            help_number(
+                ui,
+                "Raft height",
+                "Thickness of the base plate under the supports; 0 = no raft",
+                &mut p.base_height_mm,
+                0.0,
+                5.0,
+                " mm",
+            );
+            help_number(
+                ui,
+                "Raft edge angle",
+                "Slope of the raft rim; lower makes prying it off easier",
+                &mut p.base_slot_angle_deg,
+                5.0,
+                90.0,
                 "°",
             );
-            number(ui, "Foot radius", &mut p.foot_radius_mm, 0.2, 10.0, " mm");
-            number(ui, "Raft height", &mut p.base_height_mm, 0.2, 5.0, " mm");
-            number(ui, "Raft margin", &mut p.base_offset_mm, 0.0, 20.0, " mm");
-            number(ui, "Clearance", &mut p.clearance_mm, 0.1, 5.0, " mm");
-            number(ui, "Safety factor", &mut p.safety_factor, 0.1, 10.0, "");
+            help_number(
+                ui,
+                "Foot height",
+                "Height of the cone where each bar meets the raft",
+                &mut p.foot_height_mm,
+                0.0,
+                20.0,
+                " mm",
+            );
+            help_number(
+                ui,
+                "Merge distance",
+                "Bars this close (horizontally) may join or be braced",
+                &mut p.merge_distance_mm,
+                1.0,
+                100.0,
+                " mm",
+            );
+            help_number(
+                ui,
+                "Head tilt",
+                "How far a contact may lean from straight down",
+                &mut p.head_max_tilt_deg,
+                0.0,
+                90.0,
+                "°",
+            );
+            if lattice {
+                help_number(
+                    ui,
+                    "Lattice reach",
+                    "Longest branch from a lattice node to a contact",
+                    &mut p.branch_max_mm,
+                    1.0,
+                    100.0,
+                    " mm",
+                );
+            }
+            for (label, help, v, range) in [
+                (
+                    "Bar sides",
+                    "Facets around each bar",
+                    &mut p.strut_sides,
+                    3..=64,
+                ),
+                (
+                    "Lattice widening",
+                    "Cells of height per extra ring at the foot",
+                    &mut p.height_width_ratio,
+                    1..=100,
+                ),
+                (
+                    "Widening rings",
+                    "Most extra rings; only tall lattices grow them",
+                    &mut p.max_extend,
+                    0..=20,
+                ),
+            ] {
+                if !lattice && label != "Bar sides" {
+                    continue;
+                }
+                let l = ui.label(label);
+                ui.add(DragValue::new(v).range(range))
+                    .on_hover_text(help)
+                    .labelled_by(l.id);
+                ui.end_row();
+            }
+            help_number(
+                ui,
+                "Film peel stress",
+                "Higher adds more contacts under large areas",
+                &mut p.sigma_film_kpa,
+                0.0,
+                1000.0,
+                " kPa",
+            );
+            help_number(
+                ui,
+                "Tip strength",
+                "Stress one contact holds; lower adds more contacts",
+                &mut p.tau_tip_mpa,
+                0.1,
+                100.0,
+                " MPa",
+            );
+            help_number(
+                ui,
+                "Detection cell",
+                "Pixel size used to find floating regions; smaller is slower",
+                &mut p.cell_mm,
+                0.02,
+                1.0,
+                " mm",
+            );
+            help_number(
+                ui,
+                "Raft margin",
+                "How far the raft reaches past the feet",
+                &mut p.base_offset_mm,
+                0.0,
+                20.0,
+                " mm",
+            );
+            help_number(
+                ui,
+                "Clearance",
+                "Room kept between bars and the part",
+                &mut p.clearance_mm,
+                0.1,
+                5.0,
+                " mm",
+            );
+            help_number(
+                ui,
+                "Safety factor",
+                "Multiplies the expected peel force",
+                &mut p.safety_factor,
+                0.1,
+                10.0,
+                "",
+            );
         });
         ui.checkbox(
             &mut p.allow_part_landing,
             "Let supports stand on the part when needed",
         );
-        if ui.button("Reset to preset").clicked() {
+        if ui.button("Reset to defaults").clicked() {
             *p = SupportParams::preset(self.preset).with_film(self.printer.film);
         }
         if let Err(e) = p.validate() {

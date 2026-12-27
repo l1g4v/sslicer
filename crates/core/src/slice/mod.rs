@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
 use crate::mesh::Mesh;
@@ -35,7 +36,8 @@ use crate::scene::Scene;
 pub use geometry::Segment;
 
 /// Which device to slice on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Device {
     /// Prefer the GPU (high-performance adapter); fall back to CPU when no
     /// adapter is available.
@@ -48,12 +50,13 @@ pub enum Device {
 }
 
 /// Slicing options.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SliceOptions {
     /// Device selection (see [`Device`]).
     pub device: Device,
     /// Anti-aliasing level: number of sub-scanlines per pixel row.
-    /// One of 1, 2, 4, 8. Level 1 thresholds coverage at 50 % (binary).
+    /// One of 1, 2, 4 or 8. Level 1 thresholds coverage at 50 % (binary).
     pub antialias: u32,
 }
 
