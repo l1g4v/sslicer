@@ -1,0 +1,11 @@
+# Source: UVtools v7.2.4 (4eb2869) "PrusaSlicer/printer/Elegoo Mars 5.ini" (AGPL-3.0, see NOTICE):
+# resolution, volume, mirror and format. film = "fep" is an assumption for the load model only.
+# UNTESTED ON HARDWARE.
+id = "elegoo-mars-5"
+name = "Elegoo Mars 5"
+px = [4098, 2560]
+volume_mm = [143.43, 89.6, 150.0]
+mirror = [true, false]
+rotate90 = false
+formats = ["goo"]
+film = "fep"

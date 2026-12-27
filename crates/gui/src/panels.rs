@@ -245,11 +245,12 @@ impl App {
             let l = ui.label("Resin");
             ComboBox::from_id_salt("resin")
                 .width(260.0)
-                .selected_text(&self.resin.name)
+                .selected_text(self.resin.label())
                 .show_ui(ui, |ui| {
-                    for r in &self.resins {
+                    for r in profile::resins_for(&self.resins, &self.printer) {
                         if ui
-                            .selectable_label(r.name == self.resin.name, &r.name)
+                            .selectable_label(r.name == self.resin.name, r.label())
+                            .on_hover_text(r.info())
                             .clicked()
                         {
                             resin = Some(r.clone());
@@ -257,9 +258,13 @@ impl App {
                     }
                 })
                 .response
+                .on_hover_text(self.resin.info())
                 .labelled_by(l.id);
             ui.end_row();
         });
+        if let Some(w) = self.resin.exposure_warning() {
+            ui.weak(w);
+        }
         if let Some(p) = printer {
             self.set_printer(p);
         }

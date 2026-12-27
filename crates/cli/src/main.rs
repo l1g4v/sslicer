@@ -183,7 +183,15 @@ enum Command {
     },
 
     /// List the built-in printer and resin profiles.
-    Profiles,
+    Profiles {
+        /// Only resins that suit this printer id.
+        #[arg(long)]
+        printer: Option<String>,
+
+        /// Show one resin profile with its source.
+        #[arg(long, value_name = "RESIN")]
+        info: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -237,6 +245,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let scene = import_scene(&model)?;
             let printer = find_printer(&printer)?;
             let resin = find_resin(&resin)?;
+            warn_resin(&printer, &resin);
             let opts = SliceOptions {
                 device: device.to_device(),
                 antialias,
@@ -404,7 +413,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(())
         }
-        Command::Profiles => cmd_profiles(),
+        Command::Profiles { printer, info } => match info {
+            Some(name) => cmd_resin_info(&name),
+            None => cmd_profiles(printer.as_deref()),
+        },
     }
 }
 
@@ -490,6 +502,7 @@ fn cmd_slice(
     }
     let printer = find_printer(printer_id)?;
     let resin = find_resin(resin_id)?;
+    warn_resin(&printer, &resin);
 
     log::info!(
         "slicing {} ({} triangles, {} object(s)) on '{}' @ {}µm, device={device:?}",
@@ -583,25 +596,61 @@ fn benchmark_passes(
 }
 
 /// Print the built-in printer and resin profiles.
-fn cmd_profiles() -> Result<(), Box<dyn std::error::Error>> {
+fn cmd_profiles(printer: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    let printer = printer.map(find_printer).transpose()?;
     println!("Printers:");
     for p in profile::builtin_printers() {
+        if printer.as_ref().is_some_and(|q| q.id != p.id) {
+            continue;
+        }
         println!(
             "  {:<28} {:>5} x {:<5} px   {:.0} x {:.0} x {:.0} mm",
             p.id, p.px[0], p.px[1], p.volume_mm[0], p.volume_mm[1], p.volume_mm[2]
         );
     }
-    println!("\nResins:");
-    for r in profile::builtin_resins() {
+    let all = profile::builtin_resins();
+    let resins = match &printer {
+        Some(p) => profile::resins_for(&all, p),
+        None => all.iter().collect(),
+    };
+    println!("\nResins (--info NAME shows the source; none is tested on hardware):");
+    for r in resins {
         println!(
-            "  {:<28} {:>3} µm layer   {:.1}s exposure   {} bottom layers",
-            r.name,
+            "  {:<72} {:>3} µm layer   {:.1}s exposure   {} bottom layers",
+            r.label(),
             (r.layer_height * 1000.0).round() as u32,
             r.exposure,
             r.bottom_layers
         );
     }
     Ok(())
+}
+
+fn cmd_resin_info(name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let r = find_resin(name)?;
+    println!(
+        "{}\n{} mm layer, {} s exposure, {} s bottom x {} layers, {} transition\n{}",
+        r.label(),
+        r.layer_height,
+        r.exposure,
+        r.bottom_exposure,
+        r.bottom_layers,
+        r.transition_layers,
+        r.info()
+    );
+    Ok(())
+}
+
+fn warn_resin(printer: &Printer, resin: &Resin) {
+    if resin.fit(printer).is_none() {
+        eprintln!(
+            "warning: resin '{}' was published for another printer",
+            resin.name
+        );
+    }
+    if let Some(w) = resin.exposure_warning() {
+        eprintln!("warning: {w}");
+    }
 }
 
 /// Find a built-in printer by id or display name.

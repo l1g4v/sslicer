@@ -1,0 +1,11 @@
+# Source: UVtools v7.2.4 (4eb2869) "PrusaSlicer/printer/EPAX X10 5K.ini" (AGPL-3.0, see NOTICE):
+# resolution, volume, mirror and format. film = "fep" is an assumption for the load model only.
+# UNTESTED ON HARDWARE.
+id = "epax-x10-5k"
+name = "EPAX X10 5K"
+px = [4920, 2880]
+volume_mm = [221.4, 129.6, 250.0]
+mirror = [true, false]
+rotate90 = false
+formats = ["ctbencrypted"]
+film = "fep"

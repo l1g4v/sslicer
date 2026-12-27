@@ -598,6 +598,18 @@ impl App {
                 self.export_path = p.with_extension(f.extension()).display().to_string();
             }
         }
+        // Another machine's exposure would ruin the print.
+        if self.resin.fit(&printer).is_none()
+            && let Some(r) = profile::resins_for(&self.resins, &printer)
+                .into_iter()
+                .find(|r| r.name.starts_with("Standard"))
+        {
+            self.notice = Some(Notice::Info(format!(
+                "Resin changed to {} for this printer",
+                r.label()
+            )));
+            self.resin = r.clone();
+        }
         self.printer = printer;
         self.plan = None;
         self.clear_slices();

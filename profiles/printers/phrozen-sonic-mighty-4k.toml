@@ -1,0 +1,12 @@
+# Source: UVtools v7.2.4 (4eb2869) "PrusaSlicer/printer/Phrozen Sonic Mighty 4K.ini" (AGPL-3.0, see NOTICE):
+# resolution, volume, mirror and format. film = "fep" is an assumption for the load model only.
+# UVtools lists CTB v3; sslicer writes a v4 file, unconfirmed on this machine.
+# UNTESTED ON HARDWARE.
+id = "phrozen-sonic-mighty-4k"
+name = "Phrozen Sonic Mighty 4K"
+px = [3840, 2400]
+volume_mm = [199.68, 124.8, 220.0]
+mirror = [true, false]
+rotate90 = false
+formats = ["ctb"]
+film = "fep"

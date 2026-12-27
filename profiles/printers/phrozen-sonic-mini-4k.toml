@@ -1,0 +1,12 @@
+# Source: UVtools v7.2.4 (4eb2869) "PrusaSlicer/printer/Phrozen Sonic Mini 4K.ini" (AGPL-3.0, see NOTICE):
+# resolution, volume, mirror and format. film = "fep" is an assumption for the load model only.
+# UVtools lists CTB v3; sslicer writes a v4 file, unconfirmed on this machine.
+# UNTESTED ON HARDWARE.
+id = "phrozen-sonic-mini-4k"
+name = "Phrozen Sonic Mini 4K"
+px = [3840, 2160]
+volume_mm = [134.4, 75.6, 130.0]
+mirror = [true, false]
+rotate90 = false
+formats = ["ctb"]
+film = "fep"

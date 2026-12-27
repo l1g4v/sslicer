@@ -325,6 +325,12 @@ struct SaveArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct ListArgs {
+    /// Printer id to filter the resins by.
+    printer: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct OpenArgs {
     /// A .sslicer file; relative paths start in the first allowed folder.
@@ -939,9 +945,22 @@ impl Server {
         reply(found.map(|f| islands_json(&f)))
     }
 
-    /// List printers, resins and support parameters with their defaults.
+    /// List printers, resins and support parameters with their defaults. Give a
+    /// printer id to get the resin profiles that suit it, best first; without one
+    /// only the machine-independent resins are listed.
     #[tool(annotations(read_only_hint = true))]
-    async fn list_profiles(&self) -> ToolResult {
+    async fn list_profiles(&self, Parameters(a): Parameters<ListArgs>) -> ToolResult {
+        let printer = match a.printer.as_deref().map(find_printer).transpose() {
+            Ok(p) => p,
+            Err(e) => return reply(Err(e)),
+        };
+        let all = profile::resins();
+        let resins = match &printer {
+            Some(p) => profile::resins_for(&all, p),
+            None => (all.iter())
+                .filter(|r| r.origin.printer.is_none() && r.origin.printer_class.is_none())
+                .collect(),
+        };
         reply(Ok(json!({
             "printers": profile::printers().iter().map(|p| json!({
                 "id": p.id,
@@ -950,12 +969,13 @@ impl Server {
                 "volume_mm": p.volume_mm,
                 "formats": p.formats.iter().map(|f| f.extension()).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
-            "resins": profile::resins().iter().map(|r| json!({
+            "resins": resins.iter().map(|r| json!({
                 "name": r.name,
                 "layer_height_mm": r.layer_height,
                 "exposure_s": r.exposure,
                 "bottom_exposure_s": r.bottom_exposure,
                 "bottom_layers": r.bottom_layers,
+                "info": r.info(),
             })).collect::<Vec<_>>(),
             "support_parameters": SupportParams::default(),
             "allowed_folders": self.sandbox.roots(),

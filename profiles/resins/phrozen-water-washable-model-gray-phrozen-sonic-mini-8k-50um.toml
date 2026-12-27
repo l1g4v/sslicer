@@ -1,0 +1,28 @@
+# Source: Phrozen resin profile page, "Water-Washable Resin - Model Gray".
+# Published exposure 3.5 ± 0.5 s, bottom 35 ± 5 s.
+# Rest time after retract NOT published: 0.
+# UNTESTED ON HARDWARE.
+name = "Phrozen Water-Washable Model Gray 50µm @ phrozen-sonic-mini-8k"
+layer_height = 0.05
+exposure = 3.5
+bottom_exposure = 35.0
+bottom_layers = 10
+transition_layers = 6
+source = "https://phrozen3d.com/en/pages/resin-mini-8k"
+source_date = "2026-12-26"
+printer = "phrozen-sonic-mini-8k"
+note = "Nominal value of the published tolerance."
+
+[normal]
+lift = [{ distance_mm = 6.0, speed_mm_s = 1.0, delay_s = 0.0 }, { distance_mm = 0.0, speed_mm_s = 1.0, delay_s = 0.0 }]
+retract = [{ distance_mm = 6.0, speed_mm_s = 2.5, delay_s = 0.0 }, { distance_mm = 0.0, speed_mm_s = 2.5, delay_s = 0.0 }]
+rest_before_lift = 0.0
+rest_after_lift = 0.0
+rest_after_retract = 0.0
+
+[bottom]
+lift = [{ distance_mm = 6.0, speed_mm_s = 1.0, delay_s = 0.0 }, { distance_mm = 0.0, speed_mm_s = 1.0, delay_s = 0.0 }]
+retract = [{ distance_mm = 6.0, speed_mm_s = 2.5, delay_s = 0.0 }, { distance_mm = 0.0, speed_mm_s = 2.5, delay_s = 0.0 }]
+rest_before_lift = 0.0
+rest_after_lift = 0.0
+rest_after_retract = 0.0

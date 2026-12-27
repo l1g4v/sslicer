@@ -1,0 +1,28 @@
+# Source: Elegoo Wiki "ELEGOO Resin Settings", model "saturn-3-ultranormal-resin+fast-printing", "Standard Resin 2.0", Grey.
+# Published exposure 3.5-4 s, bottom 35-40 s.
+# Bottom and transition layer counts are NOT published: sslicer generic defaults.
+# UNTESTED ON HARDWARE.
+name = "Elegoo Standard 2.0 Grey 100µm @ elegoo-saturn-3-ultra"
+layer_height = 0.1
+exposure = 3.5
+bottom_exposure = 35.0
+bottom_layers = 5
+transition_layers = 3
+source = "https://wiki.elegoo.com/en/resin-settings"
+source_date = "2026-12-26"
+printer = "elegoo-saturn-3-ultra"
+note = "Lower bound of the published exposure range: calibrate. Layer counts not published."
+
+[normal]
+lift = [{ distance_mm = 3.0, speed_mm_s = 5.0, delay_s = 0.0 }, { distance_mm = 2.0, speed_mm_s = 16.6667, delay_s = 0.0 }]
+retract = [{ distance_mm = 2.0, speed_mm_s = 16.6667, delay_s = 0.0 }, { distance_mm = 3.0, speed_mm_s = 5.0, delay_s = 0.0 }]
+rest_before_lift = 0.0
+rest_after_lift = 0.0
+rest_after_retract = 1.0
+
+[bottom]
+lift = [{ distance_mm = 3.0, speed_mm_s = 5.0, delay_s = 0.0 }, { distance_mm = 2.0, speed_mm_s = 16.6667, delay_s = 0.0 }]
+retract = [{ distance_mm = 2.0, speed_mm_s = 16.6667, delay_s = 0.0 }, { distance_mm = 3.0, speed_mm_s = 5.0, delay_s = 0.0 }]
+rest_before_lift = 0.0
+rest_after_lift = 0.0
+rest_after_retract = 1.0

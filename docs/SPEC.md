@@ -318,18 +318,20 @@ Anycubic binary files carry a version number, and each model accepts only some: 
 
 ### 6.2 Which format per printer
 
-| Printer | Pixels | Volume mm | UVtools format | Use |
-|---|---|---|---|---|
-| Elegoo Mars 5 Ultra | 8520×4320 | 153.36×77.76×165 | encrypted `.ctb` | **`.goo`**: a Breadslicer tester with this printer asks for `.goo` first [27]; mslicer lists it as verified [25] |
-| Elegoo Saturn 4 Ultra 16K | 15120×6230 | 211.68×118.37×220 | encrypted `.ctb` | `.goo`, else `.ctb` v5; mslicer lists it as verified [25] |
-| Elegoo Saturn 3 Ultra | 11520×5120 | 218.88×122.88×260 | `.goo` | `.goo`; mslicer verified [25] |
-| Elegoo Mars 2 Pro | 1620×2560 | 82.62×130.56×160 | `.ctb` v4 | `.ctb` v4; mslicer verified with its "legacy" export [25] |
-| Elegoo Saturn 2 | 7680×4320 | 218.88×123.12×250 | encrypted `.ctb` | `.ctb` v5 |
-| Phrozen Sonic Mighty 8K | 7680×4320 | 218.88×123.12×235 | encrypted `.ctb` | `.ctb` v5 |
-| Prusa SL1 | 1440×2560 | 68.04×120.96×150 | `.sl1` | `.sl1` |
-| Prusa SL1S SPEED | 1620×2560 | 81×128×150 | `.sl1s` | `.sl1s` |
+The list is the directory [`profiles/printers/`](../profiles/printers), one TOML file per machine; every file there is built in (`crates/core/build.rs`). Each header cites its source, mostly the UVtools v7.2.4 printer files [19]. A profile lists allowed formats in order, plus mirror and orientation flags; do not hard-code any of this in a writer. No profile is tested on hardware.
 
-Sizes are from the UVtools profiles [19]. All eight set X mirroring on. A profile lists allowed formats in order, plus mirror and orientation flags; do not hard-code any of this in a writer.
+| UVtools format | Profile format |
+|---|---|
+| `GOO` V3.0 | `goo` |
+| `ENCRYPTED.CTB` | `ctbencrypted` |
+| `CTB` v3 or v4 | `ctb` (always a v4 file, unconfirmed on v3 machines, see 6.4) |
+| Prusa SL1 / SL1S | `sl1` / `sl1s` |
+
+Where a machine is known to prefer another format, the profile says why: Mars 5 Ultra takes `.goo` first (a Breadslicer tester asks for it [27], mslicer lists it as verified [25]), then `.ctb` v5; Saturn 4 Ultra 16K likewise.
+
+Not included, because we cannot write their format: Anycubic (all), Creality Halot and CT series (`.cxdlp`), most Nova3D (`.cws`), Elegoo Jupiter 2 (`.goo` V5.1), UniFormation GKtwo (CTB with its own magic number) and GKone (`.jxs`), and the other ZIP, SVGX, FDG, LGS, PHZ and OSF machines.
+
+Some panels have non-square pixels (Saturn 3 and 4 series, Sonic Mighty Revo); `crates/core/tests/profiles.rs` lists them and fails on any other profile whose X and Y pitch differ by more than 5 %.
 
 ### 6.3 Encrypted CTB: legal note
 
@@ -435,7 +437,9 @@ pub struct Mesh { pub vertices: Vec<Vec3>, pub triangles: Vec<[u32; 3]> } // f32
 pub struct Printer { /* id, name, px: [u32;2], volume_mm: [f32;3], mirror: [bool;2],
                         rotate90: bool, formats: Vec<Format>, film: Film */ }
 pub struct Resin   { /* layer_height, exposure, bottom_exposure, bottom_layers,
-                        transition_layers, normal: Motion, bottom: Motion, pwm */ }
+                        transition_layers, normal: Motion, bottom: Motion, pwm,
+                        origin (flattened): source, source_date, printer,
+                        printer_class, note; all optional */ }
 pub struct Motion  { /* lift: [Stage;2], retract: [Stage;2], rest_before_lift,
                         rest_after_lift, rest_after_retract */ }
 pub struct Run     { pub len: u32, pub value: u8 }
@@ -450,6 +454,8 @@ pub fn slice(scene: &Scene, printer: &Printer, resin: &Resin, opts: &SliceOption
 - Core code has no GUI, printing to stdout, or global state. The CLI, GUI and MCP server call the same functions.
 - Errors use one `thiserror` enum. Library code does not panic on bad input files.
 - Import limits: 2 GB per file, 50 million triangles, 4 GB uncompressed for 3MF.
+
+**Resin profiles:** three generic presets in code plus every `profiles/resins/*.toml` (built in by `crates/core/build.rs`; users add their own in the config folder, keyed by `name`). Built-in files carry `source`, `source_date` and exactly one of `printer` (a printer id) or `printer_class` (`mono-lcd-4k`, `-6k`, `-12k`; approximate, taken from one other machine, never averaged). Pickers list exact matches, then class matches, then profiles with neither field. `Resin::validate` rejects impossible values; `Resin::exposure_warning` only warns about unusual exposure. Only published values are stored. Fields a source omits use sslicer defaults and the file's header says which (lift motion, transition and, for Elegoo, bottom layer counts). Ranges use the lower bound, tolerances the nominal value. **No profile is tested on hardware.**
 
 **MCP:** stdio by default. Tools: `import_model`, `inspect_scene`, `transform`, `orient`, `arrange`, `hollow`, `add_drain_hole`, `split_plan`, `split_apply`, `generate_supports`, `edit_supports`, `slice`, `check_islands`, `list_profiles`, `export`, `save_project`, `open_project`. File access only inside directories given by `--allow-dir`, or, without it, one private default projects folder in the user data directory (created on first use, mode 0700 on Unix; `--allow-dir` replaces it). Paths are checked after resolving symlinks and `..`; the folders in use are logged at startup (Leon, Telegram, 2026-12-26). No overwrite without `overwrite: true`. Logs go to stderr, since stdout carries the protocol.
 

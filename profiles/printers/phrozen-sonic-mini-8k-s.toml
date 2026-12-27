@@ -1,0 +1,11 @@
+# Source: UVtools v7.2.4 (4eb2869) "PrusaSlicer/printer/Phrozen Sonic Mini 8K S.ini" (AGPL-3.0, see NOTICE):
+# resolution, volume, mirror and format. film = "fep" is an assumption for the load model only.
+# UNTESTED ON HARDWARE.
+id = "phrozen-sonic-mini-8k-s"
+name = "Phrozen Sonic Mini 8K S"
+px = [7536, 3240]
+volume_mm = [165.792, 71.28, 170.0]
+mirror = [true, false]
+rotate90 = false
+formats = ["goo"]
+film = "fep"

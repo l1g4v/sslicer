@@ -1,0 +1,28 @@
+# Source: Phrozen resin profile page, "Tough ABS-Like+".
+# Published exposure 3 ± 0.5 s, bottom 8.5 ± 1.5 s.
+# Rest time after retract NOT published: 0.
+# UNTESTED ON HARDWARE.
+name = "Phrozen Tough ABS-Like+ 50µm @ phrozen-sonic-mini-8k-s"
+layer_height = 0.05
+exposure = 3.0
+bottom_exposure = 8.5
+bottom_layers = 6
+transition_layers = 6
+source = "https://phrozen3d.com/en/pages/resin-sonic-mini-8k-s"
+source_date = "2026-12-26"
+printer = "phrozen-sonic-mini-8k-s"
+note = "Nominal value of the published tolerance."
+
+[normal]
+lift = [{ distance_mm = 6.0, speed_mm_s = 1.0, delay_s = 0.0 }, { distance_mm = 0.0, speed_mm_s = 1.0, delay_s = 0.0 }]
+retract = [{ distance_mm = 6.0, speed_mm_s = 2.5, delay_s = 0.0 }, { distance_mm = 0.0, speed_mm_s = 2.5, delay_s = 0.0 }]
+rest_before_lift = 0.0
+rest_after_lift = 0.0
+rest_after_retract = 0.0
+
+[bottom]
+lift = [{ distance_mm = 6.0, speed_mm_s = 1.0, delay_s = 0.0 }, { distance_mm = 0.0, speed_mm_s = 1.0, delay_s = 0.0 }]
+retract = [{ distance_mm = 6.0, speed_mm_s = 2.5, delay_s = 0.0 }, { distance_mm = 0.0, speed_mm_s = 2.5, delay_s = 0.0 }]
+rest_before_lift = 0.0
+rest_after_lift = 0.0
+rest_after_retract = 0.0
