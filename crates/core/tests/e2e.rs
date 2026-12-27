@@ -314,12 +314,14 @@ fn project_with_several_beds_round_trips() {
     assert_eq!(b_old.name, "cube");
     assert_eq!(b_open.mesh.triangles, b_old.mesh.triangles);
     let near = |(p, q): (&glam::Vec3, &glam::Vec3)| p.distance(*q) < 1e-4;
-    assert!(b_open
-        .mesh
-        .vertices
-        .iter()
-        .zip(&b_old.mesh.vertices)
-        .all(near));
+    assert!(
+        b_open
+            .mesh
+            .vertices
+            .iter()
+            .zip(&b_old.mesh.vertices)
+            .all(near)
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -334,8 +336,8 @@ fn old_single_bed_project_migrates_to_beds() {
         [[parts]]\nid = 2\nname = \"cube\"\nplate = 1\n";
     let meshes = [table(), cube(5.0)];
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    let stored = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Stored);
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     zip.start_file("project.toml", stored).unwrap();
     zip.write_all(toml.as_bytes()).unwrap();
     for (n, mesh) in meshes.iter().enumerate() {

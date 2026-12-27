@@ -209,9 +209,13 @@ async fn beds_can_be_managed() {
     let base = folders("beds");
     let work = base.join("work");
     let (client, _) = start(&base, &["--allow-dir", work.to_str().unwrap()]).await;
-    call(&client, "import_model", json!({ "path": "table.stl", "plate": 0 }))
-        .await
-        .unwrap();
+    call(
+        &client,
+        "import_model",
+        json!({ "path": "table.stl", "plate": 0 }),
+    )
+    .await
+    .unwrap();
     // A named second bed, with the part moved onto it.
     let add = call(
         &client,
@@ -234,9 +238,13 @@ async fn beds_can_be_managed() {
     assert_eq!(scene["parts"][0]["plate"], 1);
     assert_eq!(scene["beds"].as_array().unwrap().len(), 2);
     // Removing a bed folds its part onto the first; the last bed stays.
-    call(&client, "manage_beds", json!({ "action": "remove", "bed": 0 }))
-        .await
-        .unwrap();
+    call(
+        &client,
+        "manage_beds",
+        json!({ "action": "remove", "bed": 0 }),
+    )
+    .await
+    .unwrap();
     let scene = call(&client, "inspect_scene", json!({})).await.unwrap();
     assert_eq!(scene["plates"], 1);
     assert_eq!(scene["parts"][0]["plate"], 0);

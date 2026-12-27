@@ -21,6 +21,7 @@ use crate::camera::Camera;
 use crate::holes::HoleDraft;
 use crate::inspect::Inspector;
 use crate::layer;
+use crate::profiles::{default_printer, default_resin};
 
 pub const ACCENT: Color32 = Color32::from_rgb(46, 160, 150);
 pub const WARN: Color32 = Color32::from_rgb(236, 170, 70);
@@ -107,6 +108,8 @@ pub struct App {
     pub resins: Vec<Resin>,
     pub printer: Printer,
     pub resin: Resin,
+    /// Profile window, when open.
+    pub dialog: Option<crate::profiles::Dialog>,
 
     pub tool: Tool,
     pub rotate_by: [f32; 3],
@@ -165,13 +168,8 @@ impl App {
         style(ctx);
         let printers = profile::printers();
         let resins = profile::resins();
-        let find = |id| printers.iter().find(|p: &&Printer| p.id == id);
-        let printer = find("elegoo-mars-5-ultra").unwrap_or(&printers[0]).clone();
-        let resin = resins
-            .iter()
-            .find(|r| r.name.starts_with("Standard"))
-            .unwrap_or(&resins[0])
-            .clone();
+        let printer = default_printer(&printers);
+        let resin = default_resin(&resins, &printer);
         let mut app = App {
             step: Step::Import,
             project: Project::default(),
@@ -189,6 +187,7 @@ impl App {
             resins,
             printer,
             resin,
+            dialog: None,
             tool: Tool::Move,
             rotate_by: [0.0; 3],
             scale_percent: [100.0; 3],
@@ -324,7 +323,7 @@ impl App {
             })
             .collect();
         self.plate = self.plate.min(self.project.plates() - 1);
-        if self.item().is_none() {
+        if self.item().is_none_or(|i| i.plate != self.plate) {
             let first = self.project.on_plate(self.plate).next();
             self.selected = first.map(|i| i.id);
         }
@@ -526,7 +525,13 @@ impl App {
                 app.step = app.step.max_import();
                 if let Some(id) = setup.printer {
                     match app.printers.iter().find(|p| p.id == id).cloned() {
-                        Some(p) => app.set_printer(p),
+                        Some(p) => {
+                            app.set_printer(p);
+                            // The saved resin comes next; a swap on the way is noise.
+                            if setup.resin.is_some() {
+                                app.notice = None;
+                            }
+                        }
                         None => {
                             app.notice = Some(Notice::Info(format!(
                                 "The printer profile \"{id}\" is not installed. Pick a printer."
@@ -656,7 +661,10 @@ impl App {
     }
 
     pub fn set_printer(&mut self, printer: Printer) {
-        self.params = self.params.clone().with_film(printer.film);
+        // A hand-set peel stress survives editing or swapping like printers.
+        if printer.film != self.printer.film {
+            self.params = self.params.clone().with_film(printer.film);
+        }
         self.camera = Camera::for_volume(printer.volume_mm);
         self.layer_view.scale = 0.0;
         if let Some(f) = printer.formats.first() {
@@ -666,16 +674,13 @@ impl App {
             }
         }
         // Another machine's exposure would ruin the print.
-        if self.resin.fit(&printer).is_none()
-            && let Some(r) = profile::resins_for(&self.resins, &printer)
-                .into_iter()
-                .find(|r| r.name.starts_with("Standard"))
-        {
+        if self.resin.fit(&printer).is_none() {
+            let r = default_resin(&self.resins, &printer);
             self.notice = Some(Notice::Info(format!(
                 "Resin changed to {} for this printer",
                 r.label()
             )));
-            self.resin = r.clone();
+            self.resin = r;
         }
         self.printer = printer;
         self.plan = None;
@@ -825,6 +830,8 @@ impl App {
             .file_stem()
             .map_or_else(|| "print".to_string(), |s| s.to_string_lossy().into_owned());
         let project = self.project.clone();
+        let overwrite = std::mem::take(&mut self.overwrite);
+        let mut used = BTreeSet::new();
         let beds: Vec<(usize, String)> = (0..project.plates())
             .filter(|&b| project.on_plate(b).next().is_some())
             .map(|b| {
@@ -840,23 +847,29 @@ impl App {
                         }
                     })
                     .collect();
-                (
-                    b,
-                    if safe.is_empty() {
-                        format!("bed{}", b + 1)
-                    } else {
-                        safe
-                    },
-                )
+                // Beds may share a name; their files must not.
+                let mut name = safe.clone();
+                while !used.insert(name.to_lowercase()) {
+                    name = format!("{name}-{}", b + 1);
+                }
+                (b, name)
             })
             .collect();
         self.spawn(ui, "Writing STL for every bed", move |_| {
-            let mut written = 0;
-            for (bed, name) in &beds {
-                let path = dir.join(format!("{stem}-{name}.stl"));
-                project.export_stl(*bed, &path, true)?;
-                written += 1;
+            let files: Vec<(usize, PathBuf)> = (beds.into_iter())
+                .map(|(bed, name)| (bed, dir.join(format!("{stem}-{name}.stl"))))
+                .collect();
+            // All or nothing: refuse before the first file is written.
+            if !overwrite && let Some((_, p)) = files.iter().find(|(_, p)| p.exists()) {
+                return Err(sslicer_core::Error::Prep(format!(
+                    "{} exists; tick overwrite to replace it",
+                    p.display()
+                )));
             }
+            for (bed, path) in &files {
+                project.export_stl(*bed, path, true)?;
+            }
+            let written = files.len();
             Ok(Box::new(move |app: &mut App| {
                 app.notice = Some(Notice::Info(format!(
                     "Exported {written} {} as STL.",
@@ -891,6 +904,9 @@ impl App {
             self.selected = self.project.on_plate(plate).next().map(|i| i.id);
             self.draft = None;
             self.anchors.clear();
+            self.hole = None;
+            self.orientations = None;
+            self.drag = None;
             self.plan = None;
             self.clear_slices();
         }
@@ -906,6 +922,9 @@ impl App {
     }
 
     fn shortcuts(&mut self, ui: &Context) {
+        if self.dialog.is_some() {
+            return; // Keys belong to the profile window.
+        }
         let pressed = |m: Modifiers, k: Key| {
             ui.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)))
         };
@@ -1031,6 +1050,7 @@ impl App {
         self.status_bar(ui);
         self.side_panel(ui);
         egui::CentralPanel::no_frame().show(ui, |ui| self.main_area(ui));
+        self.profile_dialog(&ctx);
         self.help(&ctx);
         self.closing(&ctx);
     }
@@ -1065,7 +1085,7 @@ fn overhang(mesh: &Mesh) -> f32 {
 }
 
 /// Core errors start in lower case; make them read as a sentence.
-fn sentence(e: &str) -> String {
+pub fn sentence(e: &str) -> String {
     let mut chars = e.chars();
     let first: String = chars
         .next()
@@ -1101,11 +1121,23 @@ fn style(ctx: &Context) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
     use std::time::Instant;
+
+    /// An app that keeps its profiles away from the user's own.
+    pub(crate) fn app() -> App {
+        static DIR: std::sync::Once = std::sync::Once::new();
+        DIR.call_once(|| {
+            let dir = std::env::temp_dir().join(format!("sslicer-gui-{}-cfg", std::process::id()));
+            // SAFETY: every test starts here, and the variable is only read
+            // through std, which locks the environment.
+            unsafe { std::env::set_var("SSLICER_CONFIG_DIR", dir) };
+        });
+        App::new(&Context::default())
+    }
 
     /// Lets background work finish, drawing frames as the real window would.
     fn wait(h: &mut Harness<'_, App>) {
@@ -1131,10 +1163,7 @@ mod tests {
         let path = dir.join("a.sslicer");
         let mut h = Harness::builder()
             .with_size([1280.0, 1600.0])
-            .build_ui_state(
-                |ui, app: &mut App| app.show(ui),
-                App::new(&Context::default()),
-            );
+            .build_ui_state(|ui, app: &mut App| app.show(ui), app());
         let app = h.state_mut();
         app.edit(|p| Ok(p.add("cube", sslicer_core::cube(20.0), 0)));
         app.step = Step::Prepare;
@@ -1168,7 +1197,7 @@ mod tests {
         let mut h = Harness::builder()
             .with_size([1280.0, 800.0])
             .build_ui_state(|ui, app: &mut App| app.show(ui), {
-                let mut app = App::new(&Context::default());
+                let mut app = app();
                 app.options.device = Device::Cpu;
                 app.printer.px = [1704, 864]; // Coarser, so the test is fast.
                 app.resin.layer_height = 0.1;
@@ -1281,7 +1310,7 @@ mod tests {
         let mut h = Harness::builder()
             .with_size([1280.0, 800.0])
             .build_ui_state(|ui, app: &mut App| app.show(ui), {
-                let mut app = App::new(&Context::default());
+                let mut app = app();
                 app.resin.layer_height = 0.1;
                 app.edit(|p| {
                     p.add("box", sslicer_core::hollow_box(20.0, 14.0), 0);
@@ -1347,10 +1376,7 @@ mod tests {
     fn cancelling_drops_the_result() {
         let mut h = Harness::builder()
             .with_size([1280.0, 800.0])
-            .build_ui_state(
-                |ui, app: &mut App| app.show(ui),
-                App::new(&Context::default()),
-            );
+            .build_ui_state(|ui, app: &mut App| app.show(ui), app());
         let ctx = h.ctx.clone();
         h.state_mut().spawn_edit(
             &ctx,
@@ -1369,5 +1395,98 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         h.run_steps(2);
         assert!(h.state().project.items.is_empty());
+    }
+
+    /// Types into a number field of the profile window.
+    fn type_number(h: &mut Harness<'_, App>, label: &str, text: &str) {
+        h.get_all_by_role_and_label(egui::Role::SpinButton, label)
+            .last()
+            .unwrap()
+            .click();
+        h.run_steps(3);
+        h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        h.event(egui::Event::Text(text.into()));
+        h.run_steps(2);
+        h.key_press(Key::Enter);
+        h.run_steps(3);
+    }
+
+    fn menu(h: &mut Harness<'_, App>, kind: &str, item: &str) {
+        click(h, kind);
+        h.run_steps(3);
+        click(h, item);
+        h.run_steps(12); // The window measures itself first.
+    }
+
+    #[test]
+    fn profiles_can_be_edited_and_deleted() {
+        let mut h = Harness::builder()
+            .with_size([1280.0, 900.0])
+            .build_ui_state(|ui, app: &mut App| app.show(ui), app());
+        wait(&mut h);
+
+        // Editing a built-in resin makes a copy; bad values cannot be saved.
+        let built_in = h.state().resin.clone();
+        menu(&mut h, "Resin profile", "Edit resin");
+        type_number(&mut h, "Exposure", "0");
+        h.get_by_label("Exposure must be between 0.01 and 600 s.");
+        click(&mut h, "Save profile");
+        assert!(h.state().dialog.is_some());
+        assert_eq!(h.state().resin, built_in);
+        type_number(&mut h, "Exposure", "3.5");
+        click(&mut h, "Save profile");
+        assert!(h.state().dialog.is_none());
+        let mine = h.state().resin.clone();
+        assert_eq!(
+            (mine.name.as_str(), mine.exposure),
+            ("Standard 50µm (copy)", 3.5)
+        );
+        assert!(h.state().resins.contains(&built_in));
+
+        // The same for a printer: the bed changes with it.
+        menu(&mut h, "Printer profile", "Edit printer");
+        type_number(&mut h, "Build height", "120");
+        click(&mut h, "Save profile");
+        let printer = h.state().printer.clone();
+        assert_eq!(printer.volume_mm[2], 120.0);
+        assert_eq!(printer.base.as_deref(), Some("elegoo-mars-5-ultra"));
+
+        // Editing the copy changes it in place, and reset brings back the original.
+        menu(&mut h, "Printer profile", "Edit printer");
+        click(&mut h, "Reset to built-in");
+        click(&mut h, "Save profile");
+        assert_eq!(h.state().printer.id, printer.id);
+        assert_eq!(h.state().printer.volume_mm[2], 165.0);
+
+        // Esc leaves everything alone.
+        menu(&mut h, "Printer profile", "New printer");
+        h.key_press(Key::Escape);
+        h.run_steps(2);
+        assert!(h.state().dialog.is_none());
+        assert_eq!(h.state().printer.id, printer.id);
+
+        // After a restart both are there.
+        let again = app();
+        assert!(again.resins.contains(&mine));
+        assert!(again.printers.iter().any(|p| p.id == printer.id));
+
+        // Deleting the ones in use falls back to what they were copied from.
+        for (kind, item) in [
+            ("Printer profile", "Delete printer"),
+            ("Resin profile", "Delete resin"),
+        ] {
+            menu(&mut h, kind, item);
+            click(&mut h, "Delete profile");
+            let Some(Notice::Info(text)) = &h.state().notice else {
+                panic!("no notice");
+            };
+            assert!(text.starts_with("Deleted") && text.contains("Now using"));
+        }
+        assert_eq!(h.state().printer.id, "elegoo-mars-5-ultra");
+        assert_eq!(h.state().resin, built_in);
+        assert!(!app().resins.contains(&mine));
+        // Built-in ones cannot be deleted.
+        menu(&mut h, "Resin profile", "Delete resin");
+        assert!(h.state().dialog.is_none());
     }
 }

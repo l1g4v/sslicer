@@ -334,11 +334,24 @@ impl Project {
     }
 
     /// Puts a part on another bed. `bed` is an index into [`Project::beds`].
+    /// It keeps its position, unless that would run into a part already there:
+    /// then it goes beside them.
     pub fn move_to_bed(&mut self, id: u32, bed: usize) -> Result<()> {
         if bed >= self.beds.len() {
             return Err(bad(format!("bed {bed} does not exist")));
         }
-        self.get_mut(id)?.plate = bed;
+        let b = self.get(id)?.bounds();
+        let others = || self.on_plate(bed).filter(|i| i.id != id).map(Item::bounds);
+        let hits = others().any(|o| {
+            b.min.x < o.max.x && o.min.x < b.max.x && b.min.y < o.max.y && o.min.y < b.max.y
+        });
+        let shift = match others().reduce(Aabb::merge) {
+            Some(all) if hits => all.max.x + 5.0 - b.min.x,
+            _ => 0.0,
+        };
+        let item = self.get_mut(id)?;
+        item.carry(&Transform::translation(Vec3::X * shift));
+        item.plate = bed;
         Ok(())
     }
 

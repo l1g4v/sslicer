@@ -546,38 +546,36 @@ impl Server {
         Parameters(a): Parameters<BedArgs>,
         rc: RequestContext<RoleServer>,
     ) -> ToolResult {
-        self.edit(&rc, move |p| {
-            match a.action.as_str() {
-                "add" => {
-                    let i = p.add_bed(a.name);
-                    Ok(json!({ "bed": i, "name": p.beds[i].name.clone() }))
-                }
-                "rename" => {
-                    let bed = a.bed.ok_or("rename needs a bed index")?;
-                    let name = a.name.ok_or("rename needs a name")?;
-                    p.rename_bed(bed, &name).map_err(text)?;
-                    Ok(json!({ "bed": bed, "name": name }))
-                }
-                "remove" => {
-                    let bed = a.bed.ok_or("remove needs a bed index")?;
-                    p.remove_bed(bed).map_err(text)?;
-                    Ok(json!({ "beds": p.plates() }))
-                }
-                "active" => {
-                    let bed = a.bed.ok_or("active needs a bed index")?;
-                    p.set_active_bed(bed).map_err(text)?;
-                    Ok(json!({ "active_bed": bed }))
-                }
-                "move" => {
-                    let part = a.part.ok_or("move needs a part id")?;
-                    let bed = a.bed.ok_or("move needs a bed index")?;
-                    p.move_to_bed(part, bed).map_err(text)?;
-                    Ok(json!({ "part": part, "bed": bed }))
-                }
-                other => Err(format!(
-                    "unknown action '{other}'; use add, rename, remove, active or move"
-                )),
+        self.edit(&rc, move |p| match a.action.as_str() {
+            "add" => {
+                let i = p.add_bed(a.name);
+                Ok(json!({ "bed": i, "name": p.beds[i].name.clone() }))
             }
+            "rename" => {
+                let bed = a.bed.ok_or("rename needs a bed index")?;
+                let name = a.name.ok_or("rename needs a name")?;
+                p.rename_bed(bed, &name).map_err(text)?;
+                Ok(json!({ "bed": bed, "name": name }))
+            }
+            "remove" => {
+                let bed = a.bed.ok_or("remove needs a bed index")?;
+                p.remove_bed(bed).map_err(text)?;
+                Ok(json!({ "beds": p.plates() }))
+            }
+            "active" => {
+                let bed = a.bed.ok_or("active needs a bed index")?;
+                p.set_active_bed(bed).map_err(text)?;
+                Ok(json!({ "active_bed": bed }))
+            }
+            "move" => {
+                let part = a.part.ok_or("move needs a part id")?;
+                let bed = a.bed.ok_or("move needs a bed index")?;
+                p.move_to_bed(part, bed).map_err(text)?;
+                Ok(json!({ "part": part, "bed": bed }))
+            }
+            other => Err(format!(
+                "unknown action '{other}'; use add, rename, remove, active or move"
+            )),
         })
         .await
     }

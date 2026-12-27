@@ -6,6 +6,7 @@ mod holes;
 mod inspect;
 mod layer;
 mod panels;
+mod profiles;
 mod render;
 mod viewport;
 

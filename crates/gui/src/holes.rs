@@ -247,11 +247,11 @@ impl App {
 mod tests {
     use super::*;
     use crate::app::Step;
-    use eframe::egui::{Context, vec2};
+    use eframe::egui::vec2;
 
     #[test]
     fn place_select_resize_and_delete_in_both_views() {
-        let mut app = App::new(&Context::default());
+        let mut app = crate::app::tests::app();
         let id = app
             .edit(|p| Ok(p.add("cube", sslicer_core::cube(20.0), 0)))
             .unwrap();
