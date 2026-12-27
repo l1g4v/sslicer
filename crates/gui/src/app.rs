@@ -1064,12 +1064,19 @@ impl App {
             self.toggle_inspect();
         }
         if self.layer_preview() || self.inspected_z().is_some() {
+            // Shift moves five times as far.
+            let mult: isize = if ui.input(|i| i.modifiers.shift) {
+                5
+            } else {
+                1
+            };
             for (key, by) in [
                 (Key::ArrowUp, 1),
                 (Key::ArrowDown, -1),
                 (Key::PageUp, 10),
                 (Key::PageDown, -10),
             ] {
+                let by = by * mult;
                 while pressed(Modifiers::NONE, key) {
                     match &self.sliced {
                         Some(s) if self.layer_preview() => {
@@ -1452,8 +1459,13 @@ pub(crate) mod tests {
         }
         assert_eq!(h.state().inspected_z(), Some(20.0));
 
-        // The slider steps one layer per arrow key once it has focus.
-        h.get_by_role(egui::accesskit::Role::Slider).focus();
+        // The top bar's layer slider steps one layer per arrow key once it has
+        // focus; the section panel carries its own vertical one.
+        h.get_all_by_role(egui::accesskit::Role::Slider)
+            .into_iter()
+            .next()
+            .unwrap()
+            .focus();
         h.run_steps(2);
         assert!((key(&mut h, Key::ArrowLeft).unwrap() - 19.9).abs() < 1e-3);
         h.get_by_label("Down").click();

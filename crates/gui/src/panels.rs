@@ -1820,7 +1820,7 @@ impl App {
         }
     }
 
-    fn slice_step(&mut self, ui: &mut Ui, ctx: &Context) {
+    fn slice_step(&mut self, ui: &mut Ui, _ctx: &Context) {
         heading(ui, "Slice");
         let mut stale = false;
         Grid::new("slice").num_columns(2).show(ui, |ui| {
@@ -1873,20 +1873,7 @@ impl App {
         if stale {
             self.clear_slices();
         }
-        let again = self.sliced.is_some();
-        let clicked = if again {
-            ui.vertical_centered_justified(|ui| ui.button("Slice again").clicked())
-                .inner
-        } else {
-            primary(ui, true, "Slice this plate").clicked()
-        };
-        if clicked {
-            self.slice(ctx);
-        }
         self.slice_result(ui);
-        if self.sliced.is_some() {
-            self.next(ui, ctx, Step::Export, true);
-        }
     }
 
     fn slice_result(&mut self, ui: &mut Ui) {
@@ -1935,9 +1922,6 @@ impl App {
         let exists = path.is_file() || stl.is_file();
         let replace = egui::Checkbox::new(&mut self.overwrite, "Replace the existing file");
         ui.add_enabled(exists, replace);
-        if primary(ui, !self.export_path.trim().is_empty(), "Save print file").clicked() {
-            self.export(ctx, false);
-        }
         if ui
             .button("Save plate as STL")
             .on_hover_text("Parts and supports as one mesh")
@@ -2091,14 +2075,15 @@ impl App {
             && let Some((_, first)) = s.islands.first()
         {
             let n = s.islands.len();
-            list.push((
-                format!(
+            list.push(Problem {
+                text: format!(
                     "{n} {} in mid-air, first at layer {}.",
                     if n == 1 { "area starts" } else { "areas start" },
                     first.layer + 1
                 ),
-                Some(Go::Layer(first.layer as usize)),
-            ));
+                kind: None,
+                spots: vec![Go::Layer(first.layer as usize)],
+            });
         }
         if let Some(s) = &self.sliced
             && self.step >= Step::Slice
@@ -2184,6 +2169,17 @@ impl App {
             }
             Some(Go::Layer(n)) => self.show_layer_problem(n),
             Some(Go::Cup(n, p)) => self.show_layer_at(n, p),
+            Some(Go::Anchor(id, p)) => {
+                self.camera.focus(p, 12.0);
+                self.camera.pitch = -0.25;
+                // Select the contact while it still exists.
+                let exists = self
+                    .anchor_set()
+                    .is_some_and(|s| s.anchors.iter().any(|a| a.id == id));
+                if exists {
+                    self.anchors = [id].into();
+                }
+            }
             None => {}
         }
     }
@@ -2241,21 +2237,32 @@ impl App {
         let last = s.len() - 1;
         self.layer = self.layer.min(last);
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        // Layer number and fine steps, above the slider.
+        ui.horizontal_wrapped(|ui| {
             ui.label("Layer");
             let mut shown = self.layer + 1;
             if ui.button("-").on_hover_text("Down").clicked() {
                 shown = shown.saturating_sub(1).max(1);
             }
-            ui.spacing_mut().slider_width = (ui.available_width() - 190.0).max(60.0);
-            ui.add(Slider::new(&mut shown, 1..=last + 1));
-            if ui.button("+").on_hover_text("Up").clicked() {
-                shown = (shown + 1).min(last + 1);
+            let field = DragValue::new(&mut shown)
+                .range(1..=last + 1)
+                .speed(1)
+                .max_decimals(0);
+            if ui.add(field).changed() {
+                self.layer = shown.saturating_sub(1);
             }
-            self.layer = shown - 1;
-            ui.weak(format!("{:.2} mm", shown as f32 * s.resin.layer_height));
+            if ui.button("+").on_hover_text("Up").clicked() {
+                self.layer = (self.layer + 1).min(last);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.weak(format!(
+                    "{:.2} mm",
+                    (self.layer + 1) as f32 * s.resin.layer_height
+                ));
+            });
         });
-        ui.horizontal(|ui| {
+        // Island and cup steps, above the slider.
+        ui.horizontal_wrapped(|ui| {
             if s.islands.is_empty() {
                 ui.label("No unsupported areas found.");
             } else {
@@ -2289,54 +2296,110 @@ impl App {
             }
         });
 
-        let [vx, vy, _] = s.printer.volume_mm;
-        let fit = |[w, h]: [usize; 2]| layer::View {
-            center: [0.0; 2],
-            scale: (vx / w as f32).max(vy / h as f32) * 1.04,
-        };
-        let Some((response, size)) = layer_canvas(ui, "Layer preview", &mut self.layer_view, fit)
-        else {
-            return;
-        };
-        let ppp = ui.ctx().pixels_per_point();
-        let (rect, view) = (response.rect, self.layer_view);
-        let fresh = matches!(&self.layer_texture,
-            Some((_, l, v, z)) if *l == self.layer && *v == view && *z == size);
-        if !fresh {
-            let image = layer::render(&s, self.layer, view, size);
-            let texture = ui
-                .ctx()
-                .load_texture("layer", image, egui::TextureOptions::NEAREST);
-            self.layer_texture = Some((texture, self.layer, view, size));
-        }
-        if let Some((texture, ..)) = &self.layer_texture {
-            let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-            ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
-        }
-        let painter = ui.painter_at(rect);
-        let to_screen = |p: Vec3| {
-            rect.center()
-                + egui::vec2(p.x - view.center[0], view.center[1] - p.y) / (view.scale * ppp)
-        };
-        for (_, i) in s
-            .islands
-            .iter()
-            .filter(|(_, i)| i.layer as usize == self.layer)
-        {
-            let r = (i.area_mm2.sqrt() / (view.scale * ppp)).max(10.0);
-            painter.circle_stroke(to_screen(i.pos), r, Stroke::new(2.0, BAD));
-        }
-        let px = SliceGrid::from_printer(&s.printer).pitch_x;
-        painter.text(
-            rect.left_bottom() + egui::vec2(10.0, -8.0),
-            egui::Align2::LEFT_BOTTOM,
-            format!(
-                "Seen from above. Printer pixel {:.0} µm. Drag to pan, wheel to zoom.",
-                px * 1000.0
-            ),
-            egui::FontId::proportional(13.0),
-            Color32::from_gray(170),
-        );
+        // A full-height vertical slider at the right edge, layer 1 at the
+        // bottom, with a tick at each island and suction cup.
+        let height = ui.available_height().max(120.0);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let mut shown = self.layer + 1;
+            let slider = ui.add_sized(
+                egui::vec2(40.0, height),
+                Slider::new(&mut shown, 1..=last + 1)
+                    .vertical()
+                    .show_value(false),
+            );
+            if slider.changed() {
+                self.layer = shown.saturating_sub(1);
+            }
+            // Ticks: BAD for islands, WARN for cups; a click goes there.
+            let marks: Vec<(usize, bool)> = s
+                .islands
+                .iter()
+                .map(|pair| (pair.0 as usize, false))
+                .chain(s.cups.iter().map(|pair| (pair.0 as usize, true)))
+                .collect();
+            let rect = slider.rect;
+            for (layer, cup) in marks {
+                let t = if last > 0 {
+                    layer as f32 / last as f32
+                } else {
+                    0.0
+                };
+                let at = egui::pos2(rect.left() + 8.0, rect.bottom() - t * rect.height());
+                ui.painter()
+                    .circle_filled(at, 3.0, if cup { WARN } else { BAD });
+                let hit =
+                    egui::Rect::from_min_size(at - egui::vec2(7.0, 7.0), egui::vec2(14.0, 14.0));
+                if ui
+                    .interact(hit, ui.scope_id().with(("tick", layer)), Sense::click())
+                    .clicked()
+                {
+                    self.layer = layer;
+                    let pos = s
+                        .islands
+                        .iter()
+                        .find(|(_, i)| i.layer as usize == layer)
+                        .map(|(_, i)| i.pos)
+                        .or_else(|| {
+                            s.cups
+                                .iter()
+                                .find(|(_, c)| c.layer as usize == layer)
+                                .map(|(_, c)| c.pos)
+                        });
+                    if let Some(pos) = pos {
+                        self.show_layer_at(layer, pos);
+                    }
+                }
+            }
+            let [vx, vy, _] = s.printer.volume_mm;
+            let fit = |[w, h]: [usize; 2]| layer::View {
+                center: [0.0; 2],
+                scale: (vx / w as f32).max(vy / h as f32) * 1.04,
+            };
+            if let Some((response, size)) =
+                layer_canvas(ui, "Layer preview", &mut self.layer_view, fit)
+            {
+                let ppp = ui.ctx().pixels_per_point();
+                let (rect, view) = (response.rect, self.layer_view);
+                let fresh = matches!(&self.layer_texture,
+                    Some((_, l, v, z)) if *l == self.layer && *v == view && *z == size);
+                if !fresh {
+                    let image = layer::render(&s, self.layer, view, size);
+                    let texture =
+                        ui.ctx()
+                            .load_texture("layer", image, egui::TextureOptions::NEAREST);
+                    self.layer_texture = Some((texture, self.layer, view, size));
+                }
+                if let Some((texture, ..)) = &self.layer_texture {
+                    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                    ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+                }
+                let painter = ui.painter_at(rect);
+                let to_screen = |p: Vec3| {
+                    rect.center()
+                        + egui::vec2(p.x - view.center[0], view.center[1] - p.y)
+                            / (view.scale * ppp)
+                };
+                for (_, i) in s
+                    .islands
+                    .iter()
+                    .filter(|(_, i)| i.layer as usize == self.layer)
+                {
+                    let r = (i.area_mm2.sqrt() / (view.scale * ppp)).max(10.0);
+                    painter.circle_stroke(to_screen(i.pos), r, Stroke::new(2.0, BAD));
+                }
+                let px = SliceGrid::from_printer(&s.printer).pitch_x;
+                painter.text(
+                    rect.left_bottom() + egui::vec2(10.0, -8.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    format!(
+                        "Seen from above. Printer pixel {:.0} µm. Drag to pan, wheel to zoom.",
+                        px * 1000.0
+                    ),
+                    egui::FontId::proportional(13.0),
+                    Color32::from_gray(170),
+                );
+            }
+        });
     }
 
     pub fn help(&mut self, ctx: &Context) {

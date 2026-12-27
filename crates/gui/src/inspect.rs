@@ -268,49 +268,64 @@ impl App {
             center: [center.x, center.y],
             scale: (extent.x / w as f32).max(extent.y / h as f32).max(1e-3) * 1.1,
         };
-        let Some((response, size)) =
-            layer_canvas(ui, "Cross-section preview", &mut self.inspect.view, fit)
-        else {
-            return;
-        };
-        let (rect, view) = (response.rect, self.inspect.view);
-        let fresh = self.inspect.texture.as_ref().is_some_and(|(_, d)| {
-            (d.z, d.view, d.size) == (z, view, size)
-                && d.meshes.len() == meshes.len()
-                && d.meshes.iter().zip(&meshes).all(|(a, b)| Arc::ptr_eq(a, b))
-        });
-        if !fresh {
-            let image = layer::section(&meshes, z, view, size);
-            let texture = ui
-                .ctx()
-                .load_texture("section", image, egui::TextureOptions::NEAREST);
-            let drawn = Drawn {
-                meshes,
-                z,
-                view,
-                size,
-            };
-            self.inspect.texture = Some((texture, drawn));
-        }
-        if let Some((texture, _)) = &self.inspect.texture {
-            let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
-            ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
-        }
-        let hint = match response.hover_pos() {
-            Some(at) => {
-                let off = (at - rect.center()) * ui.ctx().pixels_per_point() * view.scale;
-                let (x, y) = (view.center[0] + off.x, view.center[1] - off.y);
-                format!("X {x:.2}  Y {y:.2} mm")
+        // A vertical slider at the right edge, no ticks; layer 1 at the bottom,
+        // so both layer controls look the same.
+        let height = ui.available_height();
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let mut shown = levels.layer(z) + 1;
+            let slider = ui.add_sized(
+                egui::vec2(40.0, height),
+                Slider::new(&mut shown, 1..=levels.count)
+                    .vertical()
+                    .show_value(false),
+            );
+            if slider.changed() {
+                self.inspect_at(levels.top_of(shown - 1));
             }
-            None => "Seen from above. Drag to pan, wheel to zoom.".into(),
-        };
-        ui.painter_at(rect).text(
-            rect.left_bottom() + egui::vec2(10.0, -8.0),
-            egui::Align2::LEFT_BOTTOM,
-            hint,
-            egui::FontId::proportional(13.0),
-            Color32::from_gray(170),
-        );
+            let Some((response, size)) =
+                layer_canvas(ui, "Cross-section preview", &mut self.inspect.view, fit)
+            else {
+                return;
+            };
+            let (rect, view) = (response.rect, self.inspect.view);
+            let fresh = self.inspect.texture.as_ref().is_some_and(|(_, d)| {
+                (d.z, d.view, d.size) == (z, view, size)
+                    && d.meshes.len() == meshes.len()
+                    && d.meshes.iter().zip(&meshes).all(|(a, b)| Arc::ptr_eq(a, b))
+            });
+            if !fresh {
+                let image = layer::section(&meshes, z, view, size);
+                let texture =
+                    ui.ctx()
+                        .load_texture("section", image, egui::TextureOptions::NEAREST);
+                let drawn = Drawn {
+                    meshes,
+                    z,
+                    view,
+                    size,
+                };
+                self.inspect.texture = Some((texture, drawn));
+            }
+            if let Some((texture, _)) = &self.inspect.texture {
+                let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+                ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+            }
+            let hint = match response.hover_pos() {
+                Some(at) => {
+                    let off = (at - rect.center()) * ui.ctx().pixels_per_point() * view.scale;
+                    let (x, y) = (view.center[0] + off.x, view.center[1] - off.y);
+                    format!("X {x:.2}  Y {y:.2} mm")
+                }
+                None => "Seen from above. Drag to pan, wheel to zoom.".into(),
+            };
+            ui.painter_at(rect).text(
+                rect.left_bottom() + egui::vec2(10.0, -8.0),
+                egui::Align2::LEFT_BOTTOM,
+                hint,
+                egui::FontId::proportional(13.0),
+                Color32::from_gray(170),
+            );
+        });
     }
 }
 
