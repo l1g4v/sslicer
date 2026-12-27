@@ -17,6 +17,7 @@ use std::collections::HashMap;
 
 use glam::{DAffine3, DQuat, DVec3, Vec3};
 use manifold3d::Manifold;
+use rayon::prelude::*;
 
 use crate::error::{Error, Result};
 use crate::mesh::Mesh;
@@ -24,17 +25,21 @@ use crate::mesh::Mesh;
 /// Number of `(open, over-shared)` directed edges. `(0, 0)` means watertight
 /// and consistently wound.
 pub fn edge_defects(mesh: &Mesh) -> (usize, usize) {
-    let mut edges: HashMap<(u32, u32), u32> = HashMap::new();
-    for t in mesh.triangles.iter() {
-        for k in 0..3 {
-            *edges.entry((t[k], t[(k + 1) % 3])).or_default() += 1;
-        }
+    // Both directions of an edge side by side; `true` runs from high to low.
+    let mut edges: Vec<(u32, u32, bool)> = (mesh.triangles.par_iter())
+        .flat_map_iter(|&[a, b, c]| [(a, b), (b, c), (c, a)])
+        .map(|(a, b)| (a.min(b), a.max(b), a > b))
+        .collect();
+    edges.par_sort_unstable();
+    let (mut open, mut shared) = (0, 0);
+    for edge in edges.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+        let up = edge.partition_point(|e| !e.2);
+        let down = edge.len() - up;
+        // An edge from a point to itself is its own opposite.
+        open += usize::from((up == 0 || down == 0) && edge[0].0 != edge[0].1);
+        shared += usize::from(up > 1) + usize::from(down > 1);
     }
-    let open = edges
-        .keys()
-        .filter(|(a, b)| !edges.contains_key(&(*b, *a)))
-        .count();
-    (open, edges.values().filter(|&&n| n > 1).count())
+    (open, shared)
 }
 
 /// Enclosed volume in mm³ (negative when wound inside out).
@@ -191,4 +196,36 @@ pub fn bodies(mesh: &Mesh) -> Vec<Mesh> {
         }
     }
     groups.into_iter().map(|(_, g)| submesh(mesh, g)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edge_defects_match_a_count_per_directed_edge() {
+        let mut seed = 1u32;
+        let mut random = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % n
+        };
+        for case in 0..300 {
+            // Few points, so that edges repeat, run both ways or join a point
+            // to itself.
+            let points = 2 + case % 9;
+            let count = random(24);
+            let triangles = (0..count).map(|_| [0; 3].map(|_| random(points)));
+            let mesh = Mesh::new(vec![Vec3::ZERO; points as usize], triangles.collect());
+            let mut edges: HashMap<(u32, u32), u32> = HashMap::new();
+            for &[a, b, c] in mesh.triangles.iter() {
+                for e in [(a, b), (b, c), (c, a)] {
+                    *edges.entry(e).or_default() += 1;
+                }
+            }
+            let open = edges.keys().filter(|e| !edges.contains_key(&(e.1, e.0)));
+            let shared = edges.values().filter(|&&n| n > 1);
+            assert_eq!(edge_defects(&mesh), (open.count(), shared.count()));
+        }
+        assert_eq!(edge_defects(&crate::cube(1.0)), (0, 0));
+    }
 }
