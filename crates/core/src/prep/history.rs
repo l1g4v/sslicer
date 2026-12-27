@@ -47,4 +47,14 @@ impl<T: Clone> History<T> {
         self.undo.push(std::mem::replace(state, next));
         true
     }
+
+    /// True when there is a snapshot to undo.
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    /// True when there is a snapshot to redo.
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
 }

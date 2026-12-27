@@ -16,12 +16,35 @@ use sslicer_core::project::Settings;
 use sslicer_core::support::{Cross, Mode, Preset, SupportParams};
 use sslicer_core::{Device, SliceGrid, Transform};
 
-use crate::app::{ACCENT, App, BAD, Notice, STEPS, Step, Tool, WARN};
+use crate::app::{ACCENT, App, BAD, Notice, ProblemKind, STEPS, Step, Tool, WARN};
 use crate::layer;
 
-fn heading(ui: &mut Ui, text: &str) {
+/// Where a problem can be shown: a part, a spot in the 3D view, a layer or
+/// a suction cup.
+#[derive(Clone)]
+pub(crate) enum Go {
+    Part(u32),
+    Spot(Vec3),
+    Layer(usize),
+    Cup(usize, Vec3),
+    /// A contact anchor: focus it and select it while it exists.
+    Anchor(u32, Vec3),
+}
+
+/// One row of the problem list.
+pub(crate) struct Problem {
+    /// Plain-language description.
+    pub(crate) text: String,
+    /// Kind with several positions to step through; `None` shows one
+    /// "Show" button or none.
+    pub(crate) kind: Option<ProblemKind>,
+    /// Positions to step through, in order.
+    pub(crate) spots: Vec<Go>,
+}
+
+fn heading(ui: &mut Ui, text: &str) -> egui::Rect {
     ui.add_space(4.0);
-    ui.label(RichText::new(text).strong().size(16.0));
+    ui.label(RichText::new(text).strong().size(16.0)).rect
 }
 
 /// The main action of a step.
@@ -217,10 +240,18 @@ impl App {
                         self.save_project(&ui.ctx().clone(), false);
                     }
                     ui.add_enabled_ui(self.job.is_none(), |ui| {
-                        if ui.button("Redo").on_hover_text("Ctrl+Shift+Z").clicked() {
+                        if ui
+                            .add_enabled(self.can_redo(), Button::new("Redo"))
+                            .on_hover_text("Ctrl+Shift+Z")
+                            .clicked()
+                        {
                             self.redo();
                         }
-                        if ui.button("Undo").on_hover_text("Ctrl+Z").clicked() {
+                        if ui
+                            .add_enabled(self.can_undo(), Button::new("Undo"))
+                            .on_hover_text("Ctrl+Z")
+                            .clicked()
+                        {
                             self.undo();
                         }
                     });
@@ -289,15 +320,25 @@ impl App {
             .resizable(false)
             .exact_size(330.0)
             .show(ui, |ui| {
+                self.panel_footer(ui, &ctx);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        if self.goto_warnings {
+                            if let Some(rect) = self.warnings_rect {
+                                ui.scroll_to_rect(rect, Some(Align::Center));
+                            }
+                            self.goto_warnings = false;
+                        }
                         ui.add_space(6.0);
                         ui.add_enabled_ui(self.job.is_none(), |ui| {
                             self.profile_picker(ui);
                             ui.separator();
                             self.beds_panel(ui);
                             ui.separator();
+                            // The problems sit above the step's own controls,
+                            // so "Show" in the footer has somewhere to go.
+                            self.warnings(ui, &ctx);
                             match self.step {
                                 Step::Import => self.import_step(ui, &ctx),
                                 Step::Prepare => self.prepare_step(ui, &ctx),
@@ -305,11 +346,115 @@ impl App {
                                 Step::Slice => self.slice_step(ui, &ctx),
                                 Step::Export => self.export_step(ui, &ctx),
                             }
-                            self.warnings(ui, &ctx);
                         });
                         ui.add_space(12.0);
                     });
             });
+    }
+
+    /// Fixed footer under the scrolling panel: the problem count, the step's
+    /// main button and "Next", always on screen.
+    fn panel_footer(&mut self, ui: &mut Ui, ctx: &Context) {
+        egui::Panel::bottom("footer").show(ui, |ui| {
+            let problems = self.problems().len();
+            if problems > 0 {
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        WARN,
+                        format!("{problems} problem{}", if problems == 1 { "" } else { "s" }),
+                    );
+                    if ui
+                        .button("Show")
+                        .on_hover_text("Scroll to the problem list")
+                        .clicked()
+                    {
+                        self.goto_warnings = true;
+                    }
+                });
+            }
+            ui.horizontal_wrapped(|ui| {
+                match self.step {
+                    Step::Import => {
+                        if primary(ui, true, "Choose files").clicked() {
+                            self.open_dialog(ctx);
+                        }
+                    }
+                    Step::Prepare => {}
+                    Step::Support => {
+                        if self.draft.is_some() {
+                            if primary(ui, true, "Apply edits").clicked() {
+                                self.apply_draft(ctx);
+                            }
+                            if ui.button("Discard edits").clicked() {
+                                self.draft = None;
+                                self.anchors.clear();
+                            }
+                        } else {
+                            let has = self.item().is_some_and(|i| i.supports.is_some());
+                            let text = if has {
+                                "Generate again"
+                            } else {
+                                "Generate supports"
+                            };
+                            if primary(ui, self.selected.is_some(), text)
+                                .on_hover_text("Supports placed or moved by hand are kept")
+                                .clicked()
+                            {
+                                self.generate_supports(ctx, false);
+                            }
+                        }
+                    }
+                    Step::Slice => {
+                        if self.sliced.is_some() {
+                            if ui.button("Slice again").clicked() {
+                                self.slice(ctx);
+                            }
+                        } else if primary(ui, true, "Slice this plate").clicked() {
+                            self.slice(ctx);
+                        }
+                    }
+                    Step::Export => {
+                        if primary(ui, !self.export_path.trim().is_empty(), "Save print file")
+                            .clicked()
+                        {
+                            self.export(ctx, false);
+                        }
+                    }
+                }
+                // "Next", highlighted once this step's own work is done.
+                let next = match self.step {
+                    Step::Import => {
+                        (!self.project.items.is_empty()).then_some((Step::Prepare, true))
+                    }
+                    Step::Prepare => Some((Step::Support, true)),
+                    Step::Support => Some((
+                        Step::Slice,
+                        self.item().is_some_and(|i| i.supports.is_some()) && self.draft.is_none(),
+                    )),
+                    Step::Slice => self.sliced.is_some().then_some((Step::Export, true)),
+                    Step::Export => None,
+                };
+                if let Some((step, ready)) = next {
+                    self.next_button(ui, ctx, step, ready);
+                }
+            });
+            ui.add_space(4.0);
+        });
+    }
+
+    /// The "Next: ..." button; `ready` highlights it once the step is done.
+    fn next_button(&mut self, ui: &mut Ui, ctx: &Context, step: Step, ready: bool) {
+        let name = STEPS.iter().find(|s| s.0 == step).map_or("", |s| s.1);
+        let text = format!("Next: {name}");
+        let clicked = if ready {
+            primary(ui, true, &text).clicked()
+        } else {
+            ui.add(Button::new(text).min_size(egui::vec2(0.0, 34.0)))
+                .clicked()
+        };
+        if clicked {
+            self.go_to(ctx, step);
+        }
     }
 
     /// Bed management: pick the bed to work on, add, rename or remove beds and
@@ -411,7 +556,9 @@ impl App {
                 }
             });
         }
-        if let Some(id) = self.selected {
+        if let Some(id) = self.selected
+            && self.project.beds.len() > 1
+        {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Move the selected part to:");
                 for (i, name) in &beds {
@@ -476,9 +623,6 @@ impl App {
             "STL, OBJ or 3MF in millimetres, or a saved project. You can also drop files on the \
              window.",
         );
-        if primary(ui, true, "Choose files").clicked() {
-            self.open_dialog(ctx);
-        }
         ui.horizontal(|ui| {
             let field = TextEdit::singleline(&mut self.import_path)
                 .hint_text("or type a file path")
@@ -494,23 +638,6 @@ impl App {
         if !self.project.items.is_empty() {
             heading(ui, "On this plate");
             self.part_list(ui);
-            self.next(ui, ctx, Step::Prepare, true);
-        }
-    }
-
-    /// `ready` highlights the button once this step's own work is done.
-    fn next(&mut self, ui: &mut Ui, ctx: &Context, step: Step, ready: bool) {
-        let name = STEPS.iter().find(|s| s.0 == step).map_or("", |s| s.1);
-        ui.add_space(8.0);
-        let text = format!("Next: {name}");
-        let clicked = if ready {
-            primary(ui, true, &text).clicked()
-        } else {
-            ui.vertical_centered_justified(|ui| ui.button(text).clicked())
-                .inner
-        };
-        if clicked {
-            self.go_to(ctx, step);
         }
     }
 
@@ -577,25 +704,11 @@ impl App {
         }
 
         heading(ui, "Place");
-        ui.horizontal(|ui| {
-            for (tool, name, key) in [
-                (Tool::Move, "Move", "M"),
-                (Tool::Rotate, "Rotate", "R"),
-                (Tool::Scale, "Scale", "S"),
-            ] {
-                let button = Button::selectable(self.tool == tool, name)
-                    .frame_when_inactive(true)
-                    .min_size(egui::vec2(70.0, 28.0));
-                if ui.add(button).on_hover_text(key).clicked() {
-                    self.tool = tool;
-                }
-            }
-        });
         if supported && self.tool != Tool::Move {
             ui.weak("Turning or resizing removes this part's supports.");
         }
         match self.tool {
-            Tool::Move => self.move_fields(ui, id),
+            Tool::Move | Tool::LayFlat => self.move_fields(ui, id),
             Tool::Rotate => self.rotate_fields(ui, ctx, id),
             Tool::Scale => self.scale_fields(ui, id),
             Tool::Drain => {}
@@ -656,7 +769,6 @@ impl App {
         egui::CollapsingHeader::new("Split into pieces")
             .open((outside && self.plan.is_none()).then_some(true))
             .show(ui, |ui| self.split_fields(ui, ctx, id, outside));
-        self.next(ui, ctx, Step::Support, true);
     }
 
     fn move_fields(&mut self, ui: &mut Ui, id: u32) {

@@ -1,12 +1,13 @@
 //! Application state, background jobs and shortcuts.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use eframe::egui::{self, Color32, Context, Key, KeyboardShortcut, Modifiers, TextureHandle};
+use glam::{Quat, Vec3};
 use sslicer_core::mesh::Aabb;
 use sslicer_core::prep::history::History;
 use sslicer_core::prep::hollow::HollowOptions;
@@ -51,6 +52,17 @@ pub enum Tool {
     Scale,
     /// Click the surface to place a drain hole, or a hole to change it.
     Drain,
+    /// Click a face; the part turns so that face points down.
+    LayFlat,
+}
+
+/// Kinds of problem that have several positions to step through.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum ProblemKind {
+    Islands,
+    LowPoints,
+    Unrouted,
+    Collisions,
 }
 
 /// Support anchors being edited; applied as one step.
@@ -156,6 +168,12 @@ pub struct App {
     queue: Vec<PathBuf>,
     pub notice: Option<Notice>,
     pub show_help: bool,
+    /// The footer's "Show" was pressed: scroll the side panel to the problems.
+    pub goto_warnings: bool,
+    /// Where "Check these" was drawn, to scroll back to it.
+    pub warnings_rect: Option<egui::Rect>,
+    /// Current step-through position of each warning kind.
+    pub problem_pos: BTreeMap<ProblemKind, usize>,
     pub camera: Camera,
     pub drag: Option<crate::viewport::Drag>,
     pub markers: crate::viewport::MarkerCache,
@@ -223,6 +241,9 @@ impl App {
             queue: Vec::new(),
             notice: None,
             show_help: false,
+            goto_warnings: false,
+            warnings_rect: None,
+            problem_pos: BTreeMap::new(),
             drag: None,
             markers: Default::default(),
             max_triangles: usize::MAX,
@@ -367,6 +388,38 @@ impl App {
             self.anchors.clear();
         } else if self.history.redo(&mut self.project) {
             self.changed();
+        }
+    }
+
+    /// True when Undo would do something now; a draft undoes its own edits.
+    pub fn can_undo(&self) -> bool {
+        self.job.is_none()
+            && match &self.draft {
+                Some(d) => d.history.can_undo(),
+                None => self.history.can_undo(),
+            }
+    }
+
+    /// True when Redo would do something now.
+    pub fn can_redo(&self) -> bool {
+        self.job.is_none()
+            && match &self.draft {
+                Some(d) => d.history.can_redo(),
+                None => self.history.can_redo(),
+            }
+    }
+
+    /// Steps through the positions of a warning kind, wrapping around.
+    pub fn cycle_problem(&mut self, kind: ProblemKind, dir: isize, count: usize) -> usize {
+        let i = self.problem_pos.entry(kind).or_default();
+        *i = step_index(*i, dir, count);
+        *i
+    }
+
+    /// Keeps the step-through position of `kind` inside a changed count.
+    pub fn clamp_problem(&mut self, kind: ProblemKind, count: usize) {
+        if let Some(i) = self.problem_pos.get_mut(&kind).filter(|i| **i >= count) {
+            *i %= count.max(1);
         }
     }
 
@@ -935,10 +988,10 @@ impl App {
             return; // Typing in a field.
         }
         let ctrl = Modifiers::COMMAND;
-        if pressed(ctrl | Modifiers::SHIFT, Key::Z) || pressed(ctrl, Key::Y) {
+        if (pressed(ctrl | Modifiers::SHIFT, Key::Z) || pressed(ctrl, Key::Y)) && self.can_redo() {
             self.redo();
         }
-        if pressed(ctrl, Key::Z) {
+        if pressed(ctrl, Key::Z) && self.can_undo() {
             self.undo();
         }
         for (key, (step, _)) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5]
@@ -1098,6 +1151,11 @@ pub fn sentence(e: &str) -> String {
         "."
     };
     format!("{first}{}{dot}", chars.as_str())
+}
+
+/// The index after stepping `dir` through `count` positions, wrapping around.
+fn step_index(i: usize, dir: isize, count: usize) -> usize {
+    (i as isize + dir).rem_euclid(count.max(1) as isize) as usize
 }
 
 fn style(ctx: &Context) {
