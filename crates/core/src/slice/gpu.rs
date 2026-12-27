@@ -18,7 +18,7 @@ use wgpu::util::DeviceExt;
 use crate::error::Error;
 use crate::mesh::Mesh;
 use crate::profile::Resin;
-use crate::slice::cpu::rasterize_layer;
+use crate::slice::cpu::layer_runs;
 use crate::slice::geometry::{Segment, cross_section};
 use crate::slice::{JobCtx, Layer, SliceGrid, SliceOptions, layer_sample_z, layer_top_z};
 
@@ -302,8 +302,7 @@ impl GpuContext {
 
         // Request the limits this rasterizer needs; wgpu defaults are lower
         // (notably a 128 MiB storage-buffer binding, too small for 8K/16K
-        // layers). If the adapter cannot provide them, device creation fails
-        // and the caller's Auto mode falls back to CPU.
+        // layers). If the adapter cannot provide them, device creation fails.
         let limits = wgpu::Limits {
             max_storage_buffer_binding_size: 512 * 1024 * 1024, // 512 MiB
             max_buffer_size: 512 * 1024 * 1024,
@@ -319,7 +318,7 @@ impl GpuContext {
         }))
         .map_err(|e| Error::Gpu(e.to_string()))?;
         // wgpu's default handler panics; keep the message so slicing can fail
-        // cleanly (and Auto can fall back to the CPU).
+        // cleanly.
         let failure = Arc::new(Mutex::new(None));
         let slot = failure.clone();
         device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
@@ -456,9 +455,11 @@ impl GpuContext {
             let z = layer_sample_z(abs, resin);
             let segments = cross_section(meshes, z);
             if crowded(&segments, grid, l) {
-                let mut grey = vec![0u8; width as usize * height as usize];
-                rasterize_layer(&segments, grid, l, &mut grey);
-                sink(Layer::from_grey(i, layer_top_z(abs, resin), width, &grey))?;
+                sink(Layer {
+                    index: i,
+                    z_top_mm: layer_top_z(abs, resin),
+                    runs: layer_runs(segments.into_iter(), grid, l),
+                })?;
                 produced += 1;
                 ctx.report(produced as f32 / layer_count.max(1) as f32);
                 continue;
@@ -631,9 +632,7 @@ fn crowded(segments: &[Segment], grid: &SliceGrid, l: u32) -> bool {
 }
 
 /// Probe for a GPU adapter without creating a device. Returns the adapter
-/// name, or [`Error::NoGpuAdapter`] when none is available. Used by
-/// [`crate::slice::resolve_backend`] and by the CLI to log the selected
-/// device.
+/// name, or [`Error::NoGpuAdapter`] when none is available.
 pub fn probe_adapter() -> Result<String, Error> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {

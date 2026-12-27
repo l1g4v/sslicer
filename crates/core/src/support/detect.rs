@@ -11,7 +11,7 @@ use super::geom::{Bvh, normal};
 use crate::mesh::Mesh;
 use crate::slice::{
     SliceGrid,
-    geometry::{Segment, triangle_cross_section},
+    geometry::{Segment, Sweep},
 };
 
 /// Raster over the XY extent of the meshes.
@@ -155,56 +155,30 @@ impl Raster {
     }
 
     fn walk(&self, meshes: &[Mesh], empty: bool, mut f: impl FnMut(&LayerComps)) {
-        // Triangles by lowest point. Each block of layers looks only at those it cuts.
-        let centre = self.centre.extend(0.0);
-        let mut tris: Vec<(f32, f32, [Vec3; 3])> = meshes
-            .par_iter()
-            .flat_map(|m| {
-                m.triangles.par_iter().map(|t| {
-                    let [a, b, c] = t.map(|i| m.vertices[i as usize] - centre);
-                    (a.z.min(b.z).min(c.z), a.z.max(b.z).max(c.z), [a, b, c])
-                })
-            })
-            .collect();
+        let mut sweep = Sweep::new(meshes, self.centre.extend(0.0));
         let top = meshes
             .iter()
             .filter_map(Mesh::bounds)
             .map(|b| b.max.z)
             .fold(0.0f32, f32::max);
-        tris.par_sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         let count = (top / self.lh).ceil().max(0.0) as u32;
         let z_of = |k: u32| (k as f32 + 0.5) * self.lh;
 
         const BLOCK: u32 = 16;
         let blocks: Vec<u32> = (0..count).step_by(BLOCK as usize).collect();
         let mut prev: Vec<Span> = Vec::new();
-        let (mut next, mut cut) = (0, Vec::<u32>::new());
         for group in blocks.chunks(2 * rayon::current_num_threads().max(4)) {
-            let active: Vec<Vec<u32>> = group
+            let near: Vec<Vec<u32>> = group
                 .iter()
-                .map(|&k| {
-                    let (lo, hi) = (z_of(k), z_of((k + BLOCK).min(count) - 1));
-                    cut.retain(|&t| tris[t as usize].1 >= lo);
-                    while next < tris.len() && tris[next].0 < hi {
-                        if tris[next].1 >= lo {
-                            cut.push(next as u32);
-                        }
-                        next += 1;
-                    }
-                    cut.clone()
-                })
+                .map(|&k| sweep.between(z_of(k), z_of((k + BLOCK).min(count) - 1)))
                 .collect();
             let mut layers: Vec<LayerComps> = group
                 .par_iter()
-                .zip(active)
-                .flat_map_iter(|(&k, cut)| {
+                .zip(near)
+                .flat_map_iter(|(&k, near)| {
                     let mut layers: Vec<LayerComps> = Vec::with_capacity(BLOCK as usize);
                     for k in k..(k + BLOCK).min(count) {
-                        let z = z_of(k);
-                        let segs = (cut.iter().map(|&t| &tris[t as usize]))
-                            .filter(|t| t.0 < z && t.1 >= z)
-                            .filter_map(|(_, _, [a, b, c])| triangle_cross_section(*a, *b, *c, z));
-                        let mut spans = self.fill(segs);
+                        let mut spans = self.fill(sweep.segments(&near, z_of(k)));
                         if empty {
                             spans = self.gaps(&spans);
                         }

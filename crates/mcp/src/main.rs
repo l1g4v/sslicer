@@ -292,7 +292,7 @@ struct SliceArgs {
     /// Plate to slice (default 0).
     #[serde(default)]
     plate: usize,
-    /// "auto" (default: GPU, else CPU), "gpu" or "cpu".
+    /// "auto" (default, the faster one: CPU), "gpu" or "cpu".
     device: Option<String>,
     /// 1, 2, 4 (default) or 8.
     antialias: Option<u32>,

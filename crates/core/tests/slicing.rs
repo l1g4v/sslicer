@@ -154,8 +154,7 @@ fn cpu_and_gpu_agree() {
     }
 }
 
-/// `Device::Auto` must always succeed (it falls back to CPU when no adapter is
-/// present), and report which backend ran.
+/// `Device::Auto` must always succeed, with or without a graphics card.
 #[test]
 fn auto_device_always_slices() {
     let mut scene = Scene::new();
@@ -216,7 +215,7 @@ fn gpu_handles_crowded_rows_and_16k() {
     if sslicer_core::slice::gpu::probe_adapter().is_err() {
         return;
     }
-    let gpu = slice_summaries(&scene, &printer, &resin, Device::Auto);
+    let gpu = slice_summaries(&scene, &printer, &resin, Device::Gpu);
     assert!((gpu[0].0 - cpu[0].0).abs() < 0.05);
 }
 

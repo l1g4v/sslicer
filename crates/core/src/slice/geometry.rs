@@ -72,6 +72,58 @@ pub fn cross_section<M: Borrow<Mesh>>(meshes: &[M], z: f32) -> Vec<Segment> {
     segments
 }
 
+/// Cuts meshes at rising heights, looking only at the triangles near each one.
+pub(crate) struct Sweep {
+    /// `(lowest z, highest z, corners)`, by lowest z.
+    tris: Vec<(f32, f32, [Vec3; 3])>,
+    /// The first triangle not reached yet.
+    next: usize,
+    /// Triangles reached and not yet passed.
+    open: Vec<u32>,
+}
+
+impl Sweep {
+    /// `origin` is subtracted from every vertex.
+    pub fn new(meshes: &[Mesh], origin: Vec3) -> Sweep {
+        let mut tris: Vec<_> = meshes
+            .par_iter()
+            .flat_map(|m| {
+                m.triangles.par_iter().map(move |t| {
+                    let [a, b, c] = t.map(|i| m.vertices[i as usize] - origin);
+                    (a.z.min(b.z).min(c.z), a.z.max(b.z).max(c.z), [a, b, c])
+                })
+            })
+            .collect();
+        tris.par_sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        Sweep {
+            tris,
+            next: 0,
+            open: Vec::new(),
+        }
+    }
+
+    /// The triangles that planes from `lo` to `hi` can cut, for
+    /// [`Sweep::segments`]. `lo` must not decrease between calls.
+    pub fn between(&mut self, lo: f32, hi: f32) -> Vec<u32> {
+        let tris = &self.tris;
+        self.open.retain(|&t| tris[t as usize].1 >= lo);
+        while self.next < tris.len() && tris[self.next].0 < hi {
+            if tris[self.next].1 >= lo {
+                self.open.push(self.next as u32);
+            }
+            self.next += 1;
+        }
+        self.open.clone()
+    }
+
+    /// The cross-section at `z` of the triangles in `near`.
+    pub fn segments(&self, near: &[u32], z: f32) -> impl Iterator<Item = Segment> {
+        (near.iter().map(|&t| &self.tris[t as usize]))
+            .filter(move |t| t.0 < z && t.1 >= z)
+            .filter_map(move |(_, _, [a, b, c])| triangle_cross_section(*a, *b, *c, z))
+    }
+}
+
 /// Cross-section of a single triangle with the plane at height `z`.
 ///
 /// Vertices at or above the plane count as above, so a triangle gives one

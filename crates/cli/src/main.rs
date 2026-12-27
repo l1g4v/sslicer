@@ -36,7 +36,7 @@ enum Command {
         /// Model file: `.stl` (binary or ASCII), `.obj` or `.3mf`.
         model: PathBuf,
 
-        /// Slicing device. `auto` prefers the GPU and falls back to CPU.
+        /// Slicing device. `auto` takes the faster one, the CPU.
         #[arg(long, value_enum, default_value = "auto")]
         device: DeviceArg,
 
@@ -196,7 +196,7 @@ enum Command {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum DeviceArg {
-    /// Prefer the GPU (high-performance adapter); fall back to CPU.
+    /// The faster one: the CPU.
     Auto,
     /// Multithreaded CPU only.
     Cpu,

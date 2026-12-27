@@ -291,10 +291,10 @@ The volume, contact and time limits are targets **[choice]**. If one cannot be m
 - **Sample plane:** middle of each layer, `z = (i + 0.5) * layer_height`.
 - **Fill rule: non-zero winding** over all shells. This merges overlapping parts, supports and base with no boolean step. A cavity is an inner shell with reversed winding.
 - **Grey:** 8-bit coverage. The CPU reference uses exact horizontal coverage and 8 sub-scanlines per pixel. AA levels 1, 2, 4, 8 select the sub-scanline count; level 1 thresholds at 50 %.
-- **CPU:** active-edge scanline per layer, parallel over layers with `rayon`.
+- **CPU:** scanline per layer, parallel over layers with `rayon`. Looks only at the triangles near a layer and the pixels on an edge, and writes runs directly.
 - **GPU:** `wgpu`, orthographic view, accumulate +1/-1 per facing for surfaces beyond the slice plane, non-zero = solid. Use tiles of at most 8192 px and read back per tile.
 - **Adapter:** request `HighPerformance`. On this laptop that returned the GTX 1650 Ti, with a 32768 px texture limit; the Intel iGPU allows 16384 [tested]. Request the limits explicitly, since wgpu defaults are lower.
-- **Fallback:** no adapter, lost device or out of memory means the CPU path, with a log line. `--device auto|gpu|cpu` selects explicitly; `gpu` without an adapter is an error.
+- **Choice:** `--device auto|gpu|cpu`. `auto` is the CPU, which was faster in every test (3.4 s against 80 s for 2365 layers at 8K). `gpu` without an adapter, or with a card that fails midway, is an error.
 - **CPU vs GPU tolerance:** layer area within 0.1 % or 2 pixels per edge row, whichever is larger; mean absolute grey difference at most 1.0; fully interior and exterior pixels identical.
 - **Memory:** a 15120×6230 layer is 94 MB raw. Stream through a bounded channel and keep only run-length encoded layers.
 

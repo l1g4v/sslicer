@@ -14,7 +14,7 @@
 //!   profiles, plus built-in defaults.
 //! - [`slice`] — the slicing engine. [`slice::slice`] streams run-length-encoded
 //!   grey [`Layer`](slice::Layer)s at printer resolution with anti-aliasing,
-//!   on the GPU (wgpu) with automatic CPU fallback, or on either explicitly.
+//!   on the CPU, or on the GPU (wgpu) when asked.
 //! - [`project`] — parts, supports and plates: the document behind the GUI and
 //!   the MCP server.
 //! - [`export`] — `.goo`, `.ctb`, `.sl1` print files (see `docs/EXPORT.md`).

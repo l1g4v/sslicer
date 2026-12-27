@@ -14,8 +14,8 @@
 //!   stack is never held in memory.
 //!
 //! Backends: a multithreaded CPU rasterizer (rayon) and a GPU rasterizer
-//! (wgpu compute). [`Device`] selects auto / gpu / cpu; auto falls back to CPU
-//! when no adapter is available.
+//! (wgpu compute). [`Device`] selects auto / gpu / cpu; auto means the CPU,
+//! which was several times faster in every measured case.
 
 pub mod cpu;
 pub mod geometry;
@@ -39,8 +39,7 @@ pub use geometry::Segment;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Device {
-    /// Prefer the GPU (high-performance adapter); fall back to CPU when no
-    /// adapter is available.
+    /// The faster one: the CPU.
     #[default]
     Auto,
     /// Require the GPU; [`Error::NoGpuAdapter`] when none is available.
@@ -341,31 +340,6 @@ impl SliceGrid {
     }
 }
 
-/// Resolve the device selection into a concrete backend, creating the GPU
-/// context when needed. `auto` falls back to CPU when no adapter exists.
-pub fn resolve_backend(device: Device) -> Result<Backend, Error> {
-    match device {
-        Device::Cpu => Ok(Backend::Cpu(format!(
-            "cpu ({} threads)",
-            rayon::current_num_threads()
-        ))),
-        Device::Gpu => {
-            let info = gpu::probe_adapter()?;
-            Ok(Backend::Gpu(info))
-        }
-        Device::Auto => match gpu::probe_adapter() {
-            Ok(info) => Ok(Backend::Gpu(info)),
-            Err(e) => {
-                log::warn!("GPU unavailable ({e}); falling back to CPU slicing");
-                Ok(Backend::Cpu(format!(
-                    "cpu ({} threads)",
-                    rayon::current_num_threads()
-                )))
-            }
-        },
-    }
-}
-
 /// Compute the world-space meshes of a scene once (transforms applied).
 pub fn world_meshes(scene: &Scene) -> Vec<Mesh> {
     scene.world_meshes().map(|(_, m)| m).collect()
@@ -408,9 +382,8 @@ pub fn layer_top_z(absolute_index: i64, resin: &Resin) -> f32 {
 /// Slice a scene into a stream of run-length-encoded grey layers.
 ///
 /// This is the main entry point. It validates the options, computes the
-/// world-space meshes and the layer grid, resolves the slicing backend (GPU
-/// with CPU fallback for [`Device::Auto`]), and streams each layer to `sink`
-/// in order. Returns [`SliceStats`] describing the job.
+/// world-space meshes and the layer grid, and streams each layer to `sink` in
+/// order. Returns [`SliceStats`] describing the job.
 ///
 /// The sink's error type `E` must cover [`Error`]; layer production stops at
 /// the first `Err` returned by the sink. Cancellation via [`JobCtx`] stops
@@ -432,82 +405,22 @@ where
     let grid = SliceGrid::from_printer(printer);
     let triangles = scene.total_triangles();
 
-    // Resolve the backend, creating the GPU context when selected. Auto falls
-    // back to CPU when no adapter (or device creation) fails.
-    enum BackendRun {
-        Cpu,
-        Gpu(gpu::GpuContext),
-    }
-    let run = match opts.device {
-        Device::Cpu => BackendRun::Cpu,
-        Device::Gpu => BackendRun::Gpu(gpu::GpuContext::new()?),
-        Device::Auto => match gpu::GpuContext::new() {
-            Ok(g) => BackendRun::Gpu(g),
-            Err(e) => {
-                log::warn!("GPU slicing unavailable ({e}); falling back to CPU");
-                BackendRun::Cpu
-            }
-        },
-    };
-    let cpu = || Backend::Cpu(format!("cpu ({} threads)", rayon::current_num_threads()));
-    let mut backend = match &run {
-        BackendRun::Cpu => cpu(),
-        BackendRun::Gpu(g) => Backend::Gpu(g.adapter_name()),
-    };
-
     let (first, count) = layer_grid(scene, resin).unwrap_or((0, 0));
-    let produced = if count == 0 {
-        0
-    } else {
-        match run {
-            BackendRun::Cpu => {
-                cpu::slice_stream(&meshes, &grid, resin, opts, ctx, first, count, sink)?
-            }
-            BackendRun::Gpu(g) => {
-                let (mut done, mut sink_failed) = (0, false);
-                let result = g.slice_stream(
-                    &meshes,
-                    &grid,
-                    resin,
-                    opts,
-                    ctx,
-                    first,
-                    count,
-                    &mut |layer| {
-                        let r = sink(layer);
-                        sink_failed = r.is_err();
-                        done += r.is_ok() as u32;
-                        r
-                    },
-                );
-                match result {
-                    // The GPU gave up part-way: finish the remaining layers on the CPU.
-                    Err(_) if opts.device == Device::Auto && !sink_failed => {
-                        log::warn!("GPU slicing failed at layer {done}; continuing on the CPU");
-                        backend = cpu();
-                        let (from, left) = (first + done as i64, count - done);
-                        done + cpu::slice_stream(
-                            &meshes,
-                            &grid,
-                            resin,
-                            opts,
-                            ctx,
-                            from,
-                            left,
-                            &mut |mut layer| {
-                                layer.index += done;
-                                sink(layer)
-                            },
-                        )?
-                    }
-                    other => other?,
-                }
-            }
+    let (backend, layer_count) = match opts.device {
+        Device::Gpu => {
+            let g = gpu::GpuContext::new()?;
+            let n = g.slice_stream(&meshes, &grid, resin, opts, ctx, first, count, sink)?;
+            (Backend::Gpu(g.adapter_name()), n)
+        }
+        Device::Auto | Device::Cpu => {
+            let name = format!("cpu ({} threads)", rayon::current_num_threads());
+            let n = cpu::slice_stream(&meshes, &grid, resin, opts, ctx, first, count, sink)?;
+            (Backend::Cpu(name), n)
         }
     };
 
     Ok(SliceStats {
-        layer_count: produced,
+        layer_count,
         backend,
         duration: start.elapsed(),
         triangles,
