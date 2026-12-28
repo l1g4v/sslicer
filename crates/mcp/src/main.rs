@@ -1119,6 +1119,7 @@ impl Server {
                     .map(|r| find_resin(Some(r)))
                     .transpose()?,
                 settings: self.settings.lock().map_err(text)?.clone(),
+                original: None,
             };
             Ok((path, setup))
         };

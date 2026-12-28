@@ -23,6 +23,7 @@ use crate::holes::HoleDraft;
 use crate::inspect::Inspector;
 use crate::layer;
 use crate::profiles::{default_printer, default_resin};
+use crate::recovery::Recovery;
 
 pub const ACCENT: Color32 = Color32::from_rgb(46, 160, 150);
 pub const WARN: Color32 = Color32::from_rgb(236, 170, 70);
@@ -159,6 +160,9 @@ pub struct App {
     pub project_path: Option<PathBuf>,
     /// Changed since then.
     unsaved: bool,
+    /// Counts edits, to notice what the recovery copy lacks.
+    edits: u64,
+    pub recovery: Option<Recovery>,
     /// The window was asked to close with unsaved work or a running job.
     ask_quit: bool,
     /// Save once no job runs, then close.
@@ -234,6 +238,8 @@ impl App {
             overwrite: false,
             project_path: None,
             unsaved: false,
+            edits: 0,
+            recovery: None,
             ask_quit: false,
             quit_after_save: false,
             job: None,
@@ -331,6 +337,7 @@ impl App {
     /// Drops everything derived from the old project.
     fn changed(&mut self) {
         self.unsaved = true;
+        self.edits += 1;
         self.info = self
             .project
             .items
@@ -370,6 +377,7 @@ impl App {
             return;
         }
         if let Some(d) = &mut self.draft {
+            self.edits += 1;
             if !d.history.undo(&mut d.set) {
                 self.draft = None;
             }
@@ -384,6 +392,7 @@ impl App {
             return;
         }
         if let Some(d) = &mut self.draft {
+            self.edits += 1;
             d.history.redo(&mut d.set);
             self.anchors.clear();
         } else if self.history.redo(&mut self.project) {
@@ -434,6 +443,7 @@ impl App {
         });
         d.history.record(&d.set);
         f(&mut d.set);
+        self.edits += 1;
     }
 
     pub fn delete_anchors(&mut self) {
@@ -457,6 +467,7 @@ impl App {
         if self.job.is_some() {
             return;
         }
+        self.update_recovery(ui, true);
         let progress = Arc::new(AtomicU32::new(f32::NAN.to_bits()));
         let shared = progress.clone();
         let ctx =
@@ -568,36 +579,148 @@ impl App {
         self.spawn(ui, "Opening project", move |_| {
             let (project, setup) = Project::open(&path)?;
             Ok(Box::new(move |app: &mut App| {
-                app.commit(project);
-                app.show_plate(app.project.active_bed.min(app.project.plates() - 1));
-                app.unsaved = false;
-                app.step = app.step.max_import();
-                if let Some(id) = setup.printer {
-                    match app.printers.iter().find(|p| p.id == id).cloned() {
-                        Some(p) => {
-                            app.set_printer(p);
-                            // The saved resin comes next; a swap on the way is noise.
-                            if setup.resin.is_some() {
-                                app.notice = None;
-                            }
-                        }
-                        None => {
-                            app.notice = Some(Notice::Info(format!(
-                                "The printer profile \"{id}\" is not installed. Pick a printer."
-                            )));
-                        }
+                app.show_project(project, setup);
+                app.project_path = Some(path);
+            }))
+        });
+    }
+
+    fn show_project(&mut self, project: Project, setup: Setup) {
+        self.commit(project);
+        self.show_plate(self.project.active_bed.min(self.project.plates() - 1));
+        self.unsaved = false;
+        self.step = self.step.max_import();
+        if let Some(id) = setup.printer {
+            match self.printers.iter().find(|p| p.id == id).cloned() {
+                Some(p) => {
+                    self.set_printer(p);
+                    // The saved resin comes next; a swap on the way is noise.
+                    if setup.resin.is_some() {
+                        self.notice = None;
                     }
                 }
-                if let Some(resin) = setup.resin {
-                    app.resin = resin;
+                None => {
+                    self.notice = Some(Notice::Info(format!(
+                        "The printer profile \"{id}\" is not installed. Pick a printer."
+                    )));
                 }
-                // After the printer, whose film would overwrite the saved peel stress.
-                let defaults = Settings {
-                    support: SupportParams::default().with_film(app.printer.film),
-                    ..Settings::default()
-                };
-                app.apply_settings(setup.settings.unwrap_or(defaults));
-                app.project_path = Some(path);
+            }
+        }
+        if let Some(resin) = setup.resin {
+            self.resin = resin;
+        }
+        // After the printer, whose film would overwrite the saved peel stress.
+        let defaults = Settings {
+            support: SupportParams::default().with_film(self.printer.film),
+            ..Settings::default()
+        };
+        self.apply_settings(setup.settings.unwrap_or(defaults));
+    }
+
+    /// The choices that are saved with the parts.
+    fn setup(&self) -> Setup {
+        Setup {
+            printer: Some(self.printer.id.clone()),
+            resin: Some(self.resin.clone()),
+            settings: Some(self.settings()),
+            original: None,
+        }
+    }
+
+    /// True when closing now would lose work.
+    fn has_changes(&self) -> bool {
+        let changed =
+            self.unsaved || self.draft.is_some() || self.settings() != self.saved_settings;
+        changed && !self.project.items.is_empty()
+    }
+
+    // --- recovery ---------------------------------------------------------
+
+    /// Keeps the recovery copy up to date.
+    fn update_recovery(&mut self, ctx: &Context, before_job: bool) {
+        let Some(mut recovery) = self.recovery.take() else {
+            return;
+        };
+        let changes = self.has_changes().then(|| (self.edits, self.settings()));
+        let next = recovery.update(changes, before_job, || {
+            let mut project = self.project.clone();
+            project.active_bed = self.plate;
+            // Support edits count as applied: opening rebuilds supports anyway.
+            if let Some(d) = &self.draft {
+                let item = project.items.iter_mut().find(|i| i.id == d.part);
+                if let Some(supports) = item.and_then(|i| i.supports.as_mut()) {
+                    Arc::make_mut(supports).set = d.set.clone();
+                }
+            }
+            let path = self.project_path.as_deref().and_then(|p| p.to_str());
+            let mut setup = self.setup();
+            setup.original = path.map(Into::into);
+            (project, setup)
+        });
+        match next {
+            Ok(Some(wait)) => ctx.request_repaint_after(wait),
+            Ok(None) => {}
+            Err(e) => {
+                self.notice = Some(Notice::Error(sentence(&format!(
+                    "no recovery copy of unsaved work: {e}"
+                ))));
+            }
+        }
+        self.recovery = Some(recovery);
+    }
+
+    /// Offers work that a crash left behind.
+    fn recovery_dialog(&mut self, ctx: &Context) {
+        // Files given at the start come first, or they would replace the work.
+        if self.job.is_some() || !self.queue.is_empty() {
+            return;
+        }
+        let Some((file, age, more)) = self.recovery.as_ref().and_then(Recovery::offer) else {
+            return;
+        };
+        let file = file.to_path_buf();
+        let modal = egui::Modal::new(egui::Id::unique("recovery")).show(ctx, |ui| {
+            ui.heading("Restore unsaved work?");
+            ui.label(format!(
+                "sslicer did not close normally. A copy from {} was kept.",
+                ago(age)
+            ));
+            if more > 0 {
+                ui.label(format!("Older copies: {more}."));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Restore").clicked() {
+                    self.restore(ctx, file);
+                }
+                if ui.button("Delete the copy").clicked()
+                    && let Some(r) = &mut self.recovery
+                {
+                    r.delete_offer();
+                }
+                ui.button("Ask again next time").clicked()
+            })
+            .inner
+        });
+        if (modal.inner || modal.should_close())
+            && let Some(r) = &mut self.recovery
+        {
+            r.postpone();
+        }
+    }
+
+    /// Opens a recovery copy as unsaved work on its original file.
+    fn restore(&mut self, ui: &Context, file: PathBuf) {
+        self.spawn(ui, "Restoring", move |_| {
+            let (project, mut setup) = Project::open(&file)?;
+            Ok(Box::new(move |app: &mut App| {
+                app.project_path = setup.original.take().map(PathBuf::from);
+                app.show_project(project, setup);
+                app.unsaved = true;
+                let state = (app.edits, app.settings());
+                if let Some(r) = &mut app.recovery {
+                    r.adopt(state);
+                }
             }))
         });
     }
@@ -616,11 +739,7 @@ impl App {
         let known = self.project_path.clone();
         let mut project = self.project.clone();
         project.active_bed = self.plate;
-        let setup = Setup {
-            printer: Some(self.printer.id.clone()),
-            resin: Some(self.resin.clone()),
-            settings: Some(self.settings()),
-        };
+        let setup = self.setup();
         let ctx = ui.clone();
         self.spawn(ui, "Saving project", move |_| {
             let mut overwrite = true;
@@ -665,9 +784,7 @@ impl App {
             self.save_project(ctx, false);
             self.quit_after_save = self.job.is_some(); // The save may be refused.
         }
-        let changed =
-            self.unsaved || self.draft.is_some() || self.settings() != self.saved_settings;
-        let work = self.job.is_some() || changed && !self.project.items.is_empty();
+        let work = self.job.is_some() || self.has_changes();
         if work && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.ask_quit = true;
@@ -1005,7 +1122,8 @@ impl App {
     }
 
     fn shortcuts(&mut self, ui: &Context) {
-        if self.dialog.is_some() || self.ask_quit {
+        let offer = self.recovery.as_ref().and_then(Recovery::offer);
+        if self.dialog.is_some() || self.ask_quit || offer.is_some() && self.job.is_none() {
             return; // Keys belong to the open dialog.
         }
         let pressed = |m: Modifiers, k: Key| {
@@ -1174,13 +1292,23 @@ impl App {
         egui::CentralPanel::no_frame().show(ui, |ui| self.main_area(ui));
         self.profile_dialog(&ctx);
         self.help(&ctx);
+        self.recovery_dialog(&ctx);
         self.closing(&ctx);
+        self.update_recovery(&ctx, false);
     }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
+    }
+
+    fn on_exit(&mut self) {
+        // Normally all is saved or given up by now.
+        let keep = self.has_changes();
+        if let Some(r) = self.recovery.take() {
+            r.close(keep);
+        }
     }
 }
 
@@ -1220,6 +1348,18 @@ pub fn sentence(e: &str) -> String {
         "."
     };
     format!("{first}{}{dot}", chars.as_str())
+}
+
+/// "5 minutes ago", in the largest unit that fits.
+fn ago(age: Duration) -> String {
+    let minutes = age.as_secs() / 60;
+    let (n, unit) = match minutes {
+        0 => return "less than a minute ago".into(),
+        1..60 => (minutes, "minute"),
+        60..1440 => (minutes / 60, "hour"),
+        _ => (minutes / 1440, "day"),
+    };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
 
 /// The index after stepping `dir` through `count` positions, wrapping around.
@@ -1530,6 +1670,131 @@ pub(crate) mod tests {
         std::thread::sleep(Duration::from_millis(300));
         h.run_steps(2);
         assert!(h.state().project.items.is_empty());
+    }
+
+    #[test]
+    fn unsaved_work_survives_a_crash() {
+        let dir = std::env::temp_dir().join(format!("sslicer-gui-crash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let copies = dir.join("recovery");
+        let start = || {
+            let mut app = app();
+            app.recovery = Some(Recovery::start(&copies).unwrap());
+            let mut h = Harness::builder()
+                .with_size([1280.0, 800.0])
+                .build_ui_state(|ui, app: &mut App| app.show(ui), app);
+            h.run_steps(4); // A dialog measures itself first.
+            h
+        };
+        let files = || {
+            let files = std::fs::read_dir(&copies).unwrap();
+            let names = files.map(|f| f.unwrap().file_name().into_string().unwrap());
+            names.filter(|n| n.ends_with(EXTENSION)).count()
+        };
+        // Draws frames until the copies are as many as expected.
+        let settle = |h: &mut Harness<'_, App>, want: usize| {
+            let begin = Instant::now();
+            h.state_mut().recovery.as_mut().unwrap().make_due();
+            h.step();
+            while files() != want || h.state().recovery.as_ref().unwrap().is_writing() {
+                assert!(begin.elapsed().as_secs() < 20, "{} copies", files());
+                std::thread::sleep(Duration::from_millis(20));
+                h.step();
+            }
+        };
+        let offered = |h: &Harness<'_, App>| h.query_by_label("Restore unsaved work?").is_some();
+
+        // A saved project with later changes: a second part, moved contacts.
+        let mut h = start();
+        assert!(!offered(&h));
+        let path = dir.join("mine.sslicer");
+        h.state_mut().project_path = Some(path.clone());
+        h.state_mut().edit(|p| {
+            let id = p.add("ball", sslicer_core::uv_sphere(5.0, 24, 16), 0);
+            p.generate_supports(id, SupportParams::default())
+        });
+        let ctx = h.ctx.clone();
+        h.state_mut().save_project(&ctx, false);
+        wait(&mut h);
+        settle(&mut h, 0);
+        let saved = std::fs::read(&path).unwrap();
+        h.state_mut()
+            .edit(|p| Ok(p.add("cube", sslicer_core::cube(5.0), 0)));
+        let ball = h.state().project.items[0].id;
+        h.state_mut().selected = Some(ball);
+        let mut anchors = 0;
+        h.state_mut().edit_anchors(|set| {
+            set.delete(set.anchors[0].id);
+            anchors = set.anchors.len();
+        });
+        settle(&mut h, 1);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+
+        // Nothing new, so nothing is written again; another window sees no copy.
+        let copy = |h: &Harness<'_, App>| h.state().recovery.as_ref().unwrap().file();
+        let written =
+            |h: &Harness<'_, App>| std::fs::metadata(copy(h)).unwrap().modified().unwrap();
+        let before = written(&h);
+        settle(&mut h, 1);
+        assert_eq!(written(&h), before);
+        assert!(!offered(&start()));
+
+        // After a crash the work is offered, now or at a later start.
+        drop(h);
+        let mut h = start();
+        assert!(offered(&h));
+        click(&mut h, "Ask again next time");
+        assert!(!offered(&h) && h.state().project.items.is_empty());
+        drop(h);
+        for _ in 0..2 {
+            // The second time it crashes right after restoring.
+            let mut h = start();
+            click(&mut h, "Restore");
+            assert!(!offered(&h) && h.state().has_changes());
+            let app = h.state();
+            assert_eq!(app.project_path.as_ref(), Some(&path));
+            assert_eq!(app.project.items.len(), 2);
+            let supports = app.project.items[0].supports.as_ref().unwrap();
+            assert_eq!(supports.set.anchors.len(), anchors);
+            assert_eq!(std::fs::read(&path).unwrap(), saved);
+        }
+
+        // Saving makes the copy needless.
+        let mut h = start();
+        click(&mut h, "Restore");
+        let ctx = h.ctx.clone();
+        h.state_mut().save_project(&ctx, false);
+        wait(&mut h);
+        assert_ne!(std::fs::read(&path).unwrap(), saved);
+        settle(&mut h, 0);
+
+        // So does closing normally; an unexpected end of the window keeps it.
+        for lost in [false, true] {
+            h.state_mut()
+                .edit(|p| Ok(p.add("cube", sslicer_core::cube(5.0), 0)));
+            settle(&mut h, 1);
+            h.state_mut().unsaved = lost;
+            eframe::App::on_exit(h.state_mut());
+            assert_eq!(files(), usize::from(lost));
+            h = start();
+            assert_eq!(offered(&h), lost);
+        }
+        click(&mut h, "Delete the copy");
+        assert!(!offered(&h) && files() == 0);
+
+        // A failure is shown.
+        std::fs::remove_dir_all(&copies).unwrap();
+        h.state_mut()
+            .edit(|p| Ok(p.add("cube", sslicer_core::cube(5.0), 0)));
+        h.state_mut().recovery.as_mut().unwrap().make_due();
+        let begin = Instant::now();
+        while !matches!(&h.state().notice, Some(Notice::Error(e)) if e.contains("recovery copy")) {
+            assert!(begin.elapsed().as_secs() < 20, "no message");
+            std::thread::sleep(Duration::from_millis(20));
+            h.step();
+        }
+        drop(h);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

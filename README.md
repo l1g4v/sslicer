@@ -31,7 +31,7 @@ Before slicing, "Inspect inside" above the 3D view (or I) cuts the plate open at
 
 Holes: in the Prepare step, open "Hollow and drain holes", press "Place a hole" and click the surface. A white outline previews the hole; set diameter, depth or position, then "Apply hole". Click a listed hole (or its mouth in the view) to move, resize or delete it, also while inspecting inside. Holes, including the automatic drain holes, are saved with the project and can be removed to get the surface back. Applying a change removes the part's supports. Holes already present in an imported model are part of its surface and cannot be removed, and splitting a part makes its holes permanent. Projects with holes need this version or newer to open.
 
-Press F1 for keys and mouse controls. Undo is Ctrl+Z; it keeps 100 steps, or fewer when they take more than 1 GB. Ctrl+S saves the project (`.sslicer`): parts, beds, editable supports and holes, printer, resin and modifier settings.
+Press F1 for keys and mouse controls. Undo is Ctrl+Z; it keeps 100 steps, or fewer when they take more than 1 GB. Unsaved work is copied every two minutes and offered again after a crash; your project file is not touched. Ctrl+S saves the project (`.sslicer`): parts, beds, editable supports and holes, printer, resin and modifier settings.
 
 The same from a terminal:
 

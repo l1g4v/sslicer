@@ -7,6 +7,7 @@ mod inspect;
 mod layer;
 mod panels;
 mod profiles;
+mod recovery;
 mod render;
 mod viewport;
 
@@ -49,6 +50,16 @@ fn main() -> std::process::ExitCode {
                 app.max_triangles = render::max_triangles(&rs.device);
             }
             app.import(&cc.egui_ctx, files);
+            let dir = sslicer_core::profile::config_dir().map(|d| d.join("recovery"));
+            let dir = dir.ok_or_else(|| std::io::Error::other("there is no settings folder"));
+            match dir.and_then(|d| recovery::Recovery::start(&d)) {
+                Ok(r) => app.recovery = Some(r),
+                Err(e) => {
+                    app.notice = Some(app::Notice::Error(format!(
+                        "Unsaved work cannot be restored after a crash: {e}."
+                    )));
+                }
+            }
             Ok(Box::new(app))
         }),
     );

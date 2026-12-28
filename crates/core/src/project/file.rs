@@ -29,6 +29,9 @@ const HOLES_VERSION: u32 = 3;
 pub struct Setup {
     /// Printer profile id.
     pub printer: Option<String>,
+    /// In a recovery copy: the project file the work belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<String>,
     /// Resin profile with any changes made to it.
     pub resin: Option<Resin>,
     /// Modifier options; absent in older projects.

@@ -219,6 +219,7 @@ fn saved_project_opens_the_same() {
         settings: None,
         printer: Some(printer().id),
         resin: Some(resin()),
+        original: Some("/parts/part.sslicer".into()),
     };
 
     project.save(&setup, &file, false).unwrap();
@@ -293,6 +294,7 @@ fn project_with_several_beds_round_trips() {
         printer: Some(printer().id),
         resin: Some(resin()),
         settings: None,
+        original: None,
     };
     project.save(&setup, &file, false).unwrap();
 
