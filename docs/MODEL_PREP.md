@@ -36,4 +36,5 @@ CLI: `sslicer hollow model.stl -o out.stl [--wall --voxel --drain-diameter --dra
 - Hole filling is a centroid fan (small, flat holes).
 - Arrange packs bounding boxes, not hulls; supports are not considered yet.
 - Split score: `10*parts + Σ(area/ref + 2*thin + seam/ref)`; seam is outline length, with no view-direction weighting.
-- Splitting a 200k-triangle model takes about 33 s (release, 12 threads).
+- Splitting a 200k-triangle model takes about 33 s (release, 12 threads), and 89 s for a 220 mm ball that
+  needs 24 pieces.
