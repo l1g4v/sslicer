@@ -566,7 +566,15 @@ fn supports_stand_on_the_part_only_when_allowed_and_without_touching_it() {
     // The middle is too far from the edge for 45 degrees; a ball makes the floor uneven.
     let ball = uv_sphere(6.0, 48, 24);
     let model = join(&[shelter(12.0), ball]);
-    let (_, sup, r, _) = run(&model, Mode::Tree);
+    let part = lift(&model, 5.0);
+    let off = SupportParams {
+        mode: Mode::Tree,
+        allow_part_landing: false,
+        ..Default::default()
+    };
+    let set = SupportSet::generate(&part, off).unwrap();
+    let sup = set.build(&part);
+    let r = validate(&part, &set, &sup);
     assert!(!r.unrouted.is_empty());
     assert!(sup.struts.iter().all(|s| !s.lands));
 
@@ -589,6 +597,24 @@ fn supports_stand_on_the_part_only_when_allowed_and_without_touching_it() {
             assert!(r.islands.is_empty(), "{case}: {:?}", r.islands);
             assert!(dangling(&part, &set, &sup).is_empty(), "{case}");
         }
+    }
+}
+
+#[test]
+fn supports_grow_inside_a_hollow() {
+    // A closed cavity whose ceiling carries a peg that starts in mid-air.
+    let model = join(&[
+        hollowed(Vec3::new(-8.0, -8.0, 1.0), Vec3::new(8.0, 8.0, 11.0)),
+        boxed(Vec3::new(-1.0, -1.0, 6.0), Vec3::new(1.0, 1.0, 11.5)),
+    ]);
+    for mode in [Mode::Auto, Mode::Lattice, Mode::Tree, Mode::Bar] {
+        let (set, sup, r, part) = run(&model, mode);
+        assert!(sup.struts.iter().any(|s| s.lands), "{mode:?}");
+        assert!(r.unrouted.is_empty(), "{mode:?}: {:?}", r.unrouted);
+        assert!(r.islands.is_empty(), "{mode:?}: {:?}", r.islands);
+        assert!(r.unsupported_minima.is_empty(), "{mode:?}");
+        assert!(r.collisions.is_empty(), "{mode:?}: {:?}", r.collisions);
+        assert!(dangling(&part, &set, &sup).is_empty(), "{mode:?}");
     }
 }
 

@@ -512,8 +512,9 @@ impl<'r> Router<'r> {
         }
     }
 
-    /// Tango "smart support": crossed diamonds (spec 3.2). Returns unserved heads.
-    fn lattice(&mut self, heads: &[(u32, Vec3)]) -> Vec<(u32, Vec3)> {
+    /// Tango "smart support": crossed diamonds (spec 3.2). Columns cut off from
+    /// the plate stand on the part if `land`. Returns unserved heads.
+    fn lattice(&mut self, heads: &[(u32, Vec3)], land: bool) -> Vec<(u32, Vec3)> {
         let p = self.p;
         let half = p.diamond_width_mm / 2.0;
         let rise = half * p.diamond_angle_deg.to_radians().tan();
@@ -648,7 +649,7 @@ impl<'r> Router<'r> {
         let bvh = self.bvh;
         let drop = |n: [i32; 3]| {
             let top = pos(n);
-            let land = p.allow_part_landing.then(|| {
+            let land = land.then(|| {
                 (bvh.vertical_hits(top.x, top.y).into_iter())
                     .filter(|(z, up)| up.z > 0.0 && *z > base && *z < top.z)
                     .map(|(z, _)| z)
@@ -848,18 +849,33 @@ pub(super) fn build(bvh: &Bvh, anchors: &[Anchor], p: &SupportParams) -> Support
     };
     let total = heads.len();
     let rest = if lattice {
-        router.lattice(&heads)
+        router.lattice(&heads, false)
     } else {
         heads
     };
-    let lattice = lattice && rest.len() < total;
+    let mut built = lattice && rest.len() < total;
     let merge = matches!(p.mode, Mode::Auto | Mode::Tree | Mode::Lattice);
     let failed = router.trees(&rest, merge);
     lost.extend(anchors.iter().filter(|a| failed.contains(&a.id)));
     // A head without a shaft would float, so only routed ones are built.
     cones.retain(|(a, ..)| !failed.contains(&a.id));
     cones.extend(router.detours(&mut lost, merge));
+    // Last, so that only contacts without any way to the plate mark the part.
     if p.allow_part_landing {
+        if lattice {
+            let fits: Vec<_> = (lost.iter())
+                .filter_map(|&a| Some((a, router.heads(a, &router.usual(a), 0.0).next()?)))
+                .collect();
+            let heads: Vec<_> = fits.iter().map(|(a, (_, end))| (a.id, *end)).collect();
+            let rest = router.lattice(&heads, true);
+            built |= rest.len() < heads.len();
+            for (a, (start, end)) in fits {
+                if !rest.iter().any(|(id, _)| *id == a.id) {
+                    cones.push((a, start, end));
+                    lost.retain(|l| l.id != a.id);
+                }
+            }
+        }
         let found: Vec<_> = lost.par_iter().map(|a| router.landing(a)).collect();
         let mut found = found.into_iter();
         lost.retain(|&a| {
@@ -900,7 +916,7 @@ pub(super) fn build(bvh: &Bvh, anchors: &[Anchor], p: &SupportParams) -> Support
     }
     // Tapered lattice members are thicker at the foot, so the foot cone meets
     // them at that width.
-    let foot_top = router.radius() * (1.0 + if lattice { p.lattice_taper } else { 0.0 });
+    let foot_top = router.radius() * (1.0 + if built { p.lattice_taper } else { 0.0 });
     for f in &router.feet {
         frustum(
             &mut mesh,
@@ -928,7 +944,7 @@ pub(super) fn build(bvh: &Bvh, anchors: &[Anchor], p: &SupportParams) -> Support
     Supports {
         mesh,
         struts: router.struts,
-        lattice,
+        lattice: built,
         unrouted,
     }
 }

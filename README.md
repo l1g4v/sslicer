@@ -79,7 +79,7 @@ Press F1 for keys and mouse controls.
 
 **Undo and saving.** Ctrl+Z undoes up to 100 steps, or fewer when they take more than 1 GB. Ctrl+S saves the project (`.sslicer`): parts, beds, editable supports and holes, printer, resin and modifier settings. Unsaved work is copied every two minutes and offered again after a crash; your project file is not touched.
 
-**Supports on the part.** By default supports stand on the plate only. Where the part itself is in the way, turn on "Supports on the part" under Advanced in the Support step.
+**Supports on the part.** Contacts with no way to the plate, as inside a hollow, get supports that stand on the part. All others stand on the plate. To keep supports off the part entirely, turn off "Supports on the part" under Advanced, Bars in the Support step.
 
 **Beds.** The Beds panel adds, renames, removes and switches build plates, and moves the selected part to another one. Each bed is sliced and exported on its own; "Export all beds" writes one STL per bed. "Arrange all" lays out the parts of all beds again, so arrange before sorting parts by hand. Modifier settings apply to the whole project.
 

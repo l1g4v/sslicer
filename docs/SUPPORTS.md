@@ -4,7 +4,7 @@ Implements SPEC sections 3-4 in `sslicer_core::support`.
 
 ## Defaults used
 No answer was given to the Telegram questions, so the spec defaults apply: Medium preset,
-`auto` mode, landing on the part off, pessimistic load model (sigma_film 25 kPa FEP / 20 kPa ACF,
+`auto` mode, landing on the part on (off in the spec), pessimistic load model (sigma_film 25 kPa FEP / 20 kPa ACF,
 tau_tip 4 MPa, SF 1.0).
 
 ## API (GUI / MCP)
@@ -24,7 +24,7 @@ World space, mm, plate at Z=0. Pass the part already lifted (`lift(&mesh, params
 `SupportSet` is serde (TOML/JSON); persist it, not the mesh.
 
 CLI: `sslicer support model.stl -o out.stl [--preset light|medium|heavy] [--params script.toml]
-[--mode auto|lattice|tree|bar|grid] [--lift mm] [--allow-landing] [--save set.toml] [--load set.toml]
+[--mode auto|lattice|tree|bar|grid] [--lift mm] [--allow-landing|--no-landing] [--save set.toml] [--load set.toml]
 [--supports-only] [--printer id]`
 
 ## Comparison with the 2 mm uniform-grid baseline (Medium, lift 5 mm)
@@ -94,9 +94,11 @@ took 2 to 7 minutes.
   unrouted. Flat gaps from about 1.1 mm (Light), 1.7 mm (Medium) and 2 mm (Heavy) work with landing on.
   Measured under a 40 mm ceiling.
 - A lattice node counts as held only by a path that goes down all the way to the raft, or to the
-  foot of a column the part cuts off from the raft that can drop straight down without touching the
-  part: onto the raft, or with landing on onto the highest surface below it (Tango
-  `locateOnNeightbor`). Tips on other nodes move to trees.
+  foot of a column the part cuts off from the raft that can drop straight down onto the raft without
+  touching the part. Tips on other nodes move to trees.
+- Landing on the part comes last, for contacts with no way to the plate, e.g. inside a hollow: first a
+  lattice whose columns may stand on the highest surface below (Tango `locateOnNeightbor`), then
+  single shafts. Landings inside a hollow stay there; no tool reaches them.
 - `find_cups` warns about suction cups; they do not add to the load model.
 - Not done: prune pass, Euler buckling check, base perforation and
   non-hull base shapes, slot-angle variants, painted regions (box only).

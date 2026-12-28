@@ -78,6 +78,7 @@ pub struct SupportParams {
     pub base_slot_angle_deg: f32,
     pub z_lift_mm: f32,
     pub clearance_mm: f32,
+    /// Contacts with no way to the plate, as inside a hollow, stand on the part.
     pub allow_part_landing: bool,
     /// Horizontal distance at which tree shafts merge and get braced.
     pub merge_distance_mm: f32,
@@ -135,7 +136,7 @@ impl SupportParams {
             base_slot_angle_deg: 45.0,
             z_lift_mm: 5.0,
             clearance_mm: 0.5,
-            allow_part_landing: false,
+            allow_part_landing: true,
             merge_distance_mm: 10.0,
             branch_max_mm: 10.0,
             branch_min_mm: 1.0,

@@ -223,9 +223,9 @@ struct SupportArgs {
     printer: Option<String>,
     /// Resin profile name; sets the layer height for the checks.
     resin: Option<String>,
-    /// Let supports stand on the part where the plate cannot be reached.
-    #[serde(default)]
-    allow_part_landing: bool,
+    /// Let supports stand on the part where the plate cannot be reached, as
+    /// inside a hollow (default true).
+    allow_part_landing: Option<bool>,
     /// Drop earlier edits. Otherwise manual and locked anchors, deletions and
     /// no-support zones are kept.
     #[serde(default)]
@@ -865,7 +865,7 @@ impl Server {
                 params = params.with_film(find_printer(id)?.film);
             }
             params.layer_height_mm = find_resin(a.resin.as_deref())?.layer_height;
-            params.allow_part_landing = a.allow_part_landing;
+            params.allow_part_landing = a.allow_part_landing.unwrap_or(params.allow_part_landing);
             if let Some(mode) = &a.mode {
                 params.mode = named("mode", mode)?;
             }

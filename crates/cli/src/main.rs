@@ -98,8 +98,12 @@ enum Command {
         #[arg(long)]
         lift: Option<f32>,
         /// Allow supports to land on the part when the plate is unreachable.
+        /// The presets do; a script or document may not.
         #[arg(long)]
         allow_landing: bool,
+        /// Keep supports off the part, even where the plate is unreachable.
+        #[arg(long, conflicts_with = "allow_landing")]
+        no_landing: bool,
         /// Resume an edited support document instead of generating.
         #[arg(long)]
         load: Option<PathBuf>,
@@ -241,6 +245,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             mode,
             lift,
             allow_landing,
+            no_landing,
             load,
             save,
             supports_only,
@@ -263,7 +268,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             p.mode = mode.unwrap_or(p.mode);
-            p.allow_part_landing |= allow_landing;
+            p.allow_part_landing = (p.allow_part_landing || allow_landing) && !no_landing;
             p.z_lift_mm = lift.unwrap_or(p.z_lift_mm);
             if loaded.is_none() {
                 p.fit_lift();
