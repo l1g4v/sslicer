@@ -50,7 +50,13 @@ sorting triangles; the rest grows with the outline length of all layers, not wit
 | cube 20 mm | 12 | 123 | 0.04 s |
 | chess rook 30x30x50 mm | 206k | 357 | 0.6 s |
 | flat machine part 127x100x9 mm | 371k | 2910 | 2.6 s |
-| detailed part 85x123x120 mm | 1.5M | 6272 | 4.7 s |
+| detailed part 85x123x120 mm | 1.5M | 6396 | 6.1 s |
+| part with 240 mm slivers, upright | 386k | 3762 | 3.0 s |
+| the same, slanted (slowest pose found) | 386k | 3341 | 11.6 s |
+
+Queries go through a tree of boxes (`geom::Bvh`). It splits where the halves have the least surface,
+and gives a long triangle several boxes. With one box each and splits by count, the slanted slivers
+took 2 to 7 minutes.
 
 ## Targets from SPEC 4.5
 - NOT met: contacts at most 80 % of baseline. Measured 108 % (sphere) and 118 % (organic). The
@@ -75,7 +81,7 @@ sorting triangles; the rest grows with the outline length of all layers, not wit
 - Lattice geometry is inferred; compare with Tango by eye.
 - Contacts that cannot be routed, or lie over 2 mm off the part, get no geometry at all, and are
   reported as unrouted. Where some have no short way to the plate, the search for a longer one adds
-  1 to 2 s.
+  up to 1 s.
 - Under a low overhang the head is shortened or tilted, but only where neither a contact nor a wall or
   bend within half the contact distance holds the surface. `Report::no_room` lists overhangs where no
   head fits at all: flat gaps under about 1 mm with Light, 1.4 mm with Medium, 1.7 mm with Heavy.
