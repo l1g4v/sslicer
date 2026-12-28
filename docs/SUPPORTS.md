@@ -74,7 +74,10 @@ sorting triangles; the rest grows with the outline length of all layers, not wit
 - A node takes 6 tips, or up to 16 where contacts are dense, before a tip falls back to a tree.
 - Lattice geometry is inferred; compare with Tango by eye.
 - Contacts that cannot be routed, or lie over 2 mm off the part, get no geometry at all, and are
-  reported as unrouted.
+  reported as unrouted. Where some have no short way to the plate, the search for a longer one adds
+  1 to 2 s.
+- Overhangs get contacts only where a full-length head and a shaft fit below. In lower gaps (under
+  about 2.5 mm with Medium, 3.3 mm with Heavy) they get none, and no warning. Islands are not affected.
 - A lattice node counts as held only by a path that goes down all the way to the raft. Tips on
   other nodes move to trees.
 - `find_cups` warns about suction cups; they do not add to the load model.

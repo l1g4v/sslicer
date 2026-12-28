@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use glam::{Vec2, Vec3};
 use rayon::prelude::*;
 
+use super::detour::Ways;
 use super::geom::{Bvh, append, base_plate, frustum, hull};
 use super::{Anchor, Cross, Mode, SupportParams, Supports, Unrouted};
 use crate::mesh::{Mesh, primitives::uv_sphere};
@@ -17,6 +18,29 @@ pub struct Strut {
     pub radius: f32,
     /// True when `b` intentionally touches the part (landing).
     pub lands: bool,
+}
+
+impl Strut {
+    /// Whether it touches the part where it should not. A landing strut may do so
+    /// in its lower half.
+    pub(super) fn collides(&self, bvh: &Bvh) -> bool {
+        let b = if self.lands {
+            self.a.lerp(self.b, 0.5)
+        } else {
+            self.b
+        };
+        bvh.capsule_hits(self.a, b, self.radius * 0.98) || bvh.inside((self.a + b) * 0.5)
+    }
+}
+
+/// Places to try beside a shaft that is blocked: (sideways, distance).
+fn beside() -> impl Iterator<Item = (Vec2, f32)> {
+    [1.5f32, 3.0, 5.0, 8.0, 12.0].into_iter().flat_map(|dist| {
+        (0..16).map(move |i| {
+            let to = Vec2::from_angle(std::f32::consts::TAU * i as f32 / 16.0);
+            (to * dist, dist)
+        })
+    })
 }
 
 struct Router<'a> {
@@ -59,12 +83,37 @@ impl Router<'_> {
         self.feet.push(at.truncate());
     }
 
-    /// Head direction and end joint for an anchor, or `None` when it cannot fit.
-    fn head(&self, a: &Anchor) -> Option<(Vec3, Vec3)> {
+    fn tip_diameter(&self, a: &Anchor) -> f32 {
+        a.tip_diameter.unwrap_or(self.p.tip_diameter_mm)
+    }
+
+    /// Start and end joint of the heads along `dirs` that fit, longest first.
+    fn heads(&self, a: &Anchor, dirs: &[Vec3]) -> impl Iterator<Item = (Vec3, Vec3)> {
+        let p = self.p;
+        let tip_r = self.tip_diameter(a) / 2.0;
+        let base_r = (p.tip_base_diameter_mm / 2.0).max(tip_r);
+        let sizes = [1.0f32, 0.6, 0.35].into_iter();
+        let all = sizes.flat_map(move |scale| dirs.iter().map(move |&dir| (scale, dir)));
+        all.filter_map(move |(scale, dir)| {
+            let end = a.pos + dir * p.tip_length_mm * scale;
+            // Outside the contact zone the cone must not touch the part.
+            let fits = end.z >= self.base()
+                && (3..=8).all(|i| {
+                    let t = i as f32 / 8.0;
+                    let q = a.pos.lerp(end, t);
+                    let r = tip_r + (base_r - tip_r) * t;
+                    !self.bvh.capsule_hits(q, q, r * 0.9) && !self.bvh.inside(q)
+                });
+            fits.then_some((a.pos - dir * p.tip_depth_mm, end))
+        })
+    }
+
+    /// Directions to try first: "normal as needed", at most `head_max_tilt_deg`
+    /// from straight down, and straight down.
+    fn usual(&self, a: &Anchor) -> [Vec3; 2] {
         let p = self.p;
         let down = Vec3::NEG_Z;
         let mut n = a.normal.normalize_or(down);
-        // "Normal as needed": at most `head_max_tilt_deg` from straight down.
         let tilt = p.head_max_tilt_deg.to_radians();
         if n.angle_between(down) > tilt {
             let side = Vec3::new(n.x, n.y, 0.0).normalize_or_zero();
@@ -75,31 +124,25 @@ impl Router<'_> {
             };
             n = (down * cos + side * sin).normalize();
         }
-        let tip_r = a.tip_diameter.unwrap_or(p.tip_diameter_mm) / 2.0;
-        let base_r = (p.tip_base_diameter_mm / 2.0).max(tip_r);
-        for scale in [1.0f32, 0.6, 0.35] {
-            for dir in [n, down] {
-                let start = a.pos - dir * p.tip_depth_mm;
-                let end = a.pos + dir * p.tip_length_mm * scale;
-                if end.z < self.base() {
-                    continue;
-                }
-                // Outside the contact zone the cone must not touch the part.
-                let ok = (3..=8).all(|i| {
-                    let t = i as f32 / 8.0;
-                    let q = a.pos.lerp(end, t);
-                    let r = tip_r + (base_r - tip_r) * t;
-                    !self.bvh.capsule_hits(q, q, r * 0.9) && !self.bvh.inside(q)
-                });
-                if ok {
-                    return Some((start, end));
-                }
-            }
-        }
-        None
+        [n, down]
     }
 
-    /// Straight down, else jog sideways, else land on the part.
+    /// Every head that fits, tilted any way allowed. The usual ones come first,
+    /// then those closest to the surface normal.
+    fn all_heads(&self, a: &Anchor) -> Vec<(Vec3, Vec3)> {
+        let usual = self.usual(a);
+        let mut more: Vec<Vec3> = (0..36)
+            .map(|i| {
+                let tilt = self.p.head_max_tilt_deg.to_radians() * (1 + i / 12) as f32 / 3.0;
+                let side = Vec2::from_angle(std::f32::consts::TAU * (i % 12) as f32 / 12.0);
+                (side * tilt.sin()).extend(-tilt.cos())
+            })
+            .collect();
+        more.sort_by(|x, y| usual[0].dot(*y).total_cmp(&usual[0].dot(*x)));
+        self.heads(a, &[&usual[..], &more].concat()).collect()
+    }
+
+    /// Straight down, else with one jog sideways.
     fn drop_to_plate(&mut self, from: Vec3, r: f32) -> bool {
         let base = self.base();
         let down = |s: &Self, q: Vec3, clear: bool| {
@@ -110,14 +153,8 @@ impl Router<'_> {
                 s.tight(q, end, r)
             }
         };
-        let knees: Vec<Vec3> = [1.5f32, 3.0, 5.0, 8.0, 12.0]
-            .into_iter()
-            .flat_map(|dist| {
-                (0..16).map(move |i| {
-                    let o = Vec2::from_angle(std::f32::consts::TAU * i as f32 / 16.0) * dist;
-                    from + o.extend(-dist)
-                })
-            })
+        let knees: Vec<Vec3> = beside()
+            .map(|(to, dist)| from + to.extend(-dist))
             .filter(|knee| knee.z > base)
             .collect();
         for clear in [true, false] {
@@ -144,31 +181,153 @@ impl Router<'_> {
                 return true;
             }
         }
-        if self.p.allow_part_landing {
-            let hit = self
-                .bvh
-                .vertical_hits(from.x, from.y)
-                .into_iter()
-                .rev()
-                .find(|(z, n)| *z < from.z - 0.5 && n.z > 0.0);
-            if let Some((z, _)) = hit {
-                let end = Vec3::new(from.x, from.y, z - self.p.tip_depth_mm);
-                let neck = Vec3::new(from.x, from.y, (z + self.p.tip_length_mm).min(from.z));
-                if neck.distance(from) < 1e-3 || self.tight(from, neck, r) {
-                    if neck.distance(from) >= 1e-3 {
-                        self.push(from, neck, r);
+        false
+    }
+
+    /// Longer ways round the part to the plate, highest contact first. Takes the
+    /// contacts it can route out of `lost` and returns their heads.
+    fn detours<'a>(&mut self, lost: &mut Vec<&'a Anchor>, share: bool) -> Vec<Head<'a>> {
+        /// A shaft with corners, and the squared tip diameters it holds.
+        struct Trunk {
+            points: Vec<Vec3>,
+            load: f32,
+        }
+        let (r, base) = (self.radius(), self.base());
+        lost.sort_by(|a, b| b.pos.z.total_cmp(&a.pos.z).then(a.id.cmp(&b.id)));
+        let Some(top) = lost.first().map(|a| a.pos.z) else {
+            return Vec::new();
+        };
+        let Some(ways) = Ways::new(self.bvh, base, top, r, self.p.clearance_mm) else {
+            return Vec::new();
+        };
+        let fits: Vec<_> = lost.par_iter().map(|a| self.all_heads(a)).collect();
+        let mut trunks: Vec<Trunk> = Vec::new();
+        let (mut found, mut still) = (Vec::new(), Vec::new());
+        for (a, heads) in lost.drain(..).zip(fits) {
+            let load = self.tip_diameter(a).powi(2);
+            // A trunk takes tips until together they are as thick as it is.
+            let room = |t: &&mut Trunk| t.load + load <= self.p.strut_diameter_mm.powi(2);
+            let joint = share.then(|| {
+                let mut open: Vec<_> = trunks.iter_mut().filter(room).collect();
+                let (head, t, at) = heads.iter().find_map(|&head| {
+                    let end: Vec3 = head.1;
+                    let mut spots: Vec<(f32, usize, Vec3)> = Vec::new();
+                    for (t, trunk) in open.iter().enumerate() {
+                        for q in &trunk.points {
+                            let flat = q.truncate().distance(end.truncate());
+                            let d = q.distance(end);
+                            if d <= self.p.branch_max_mm && flat <= end.z - q.z {
+                                spots.push((d, t, *q));
+                            }
+                        }
                     }
-                    self.struts.push(Strut {
-                        a: neck,
-                        b: end,
-                        radius: self.p.tip_diameter_mm,
-                        lands: true,
-                    });
-                    return true;
+                    spots.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                    let spot = spots.into_iter().find(|s| self.tight(end, s.2, r))?;
+                    Some((head, spot.1, spot.2))
+                })?;
+                open[t].load += load;
+                Some((head, at))
+            });
+            if let Some((head, at)) = joint.flatten() {
+                self.push(head.1, at, r);
+                found.push((a, head.0, head.1));
+                continue;
+            }
+            let way = heads.par_iter().find_map_first(|&head| {
+                let way = ways.from(head.1, |a, b| self.tight(a, b, r))?;
+                Some((head, self.straighten(&way)))
+            });
+            let Some((head, corners)) = way else {
+                still.push(a);
+                continue;
+            };
+            let mut points = Vec::new();
+            for w in corners.windows(2) {
+                self.push(w[0], w[1], r);
+                self.joints.push((w[1], r));
+                let n = w[0].distance(w[1]).ceil().max(1.0);
+                points.extend((1..=n as usize).map(|i| w[0].lerp(w[1], i as f32 / n)));
+            }
+            self.foot(corners[corners.len() - 1]);
+            trunks.push(Trunk { points, load });
+            found.push((a, head.0, head.1));
+        }
+        *lost = still;
+        found
+    }
+
+    /// Corners of `way` that are needed: it may cut across free space, but the
+    /// last piece stays upright so that it can be braced.
+    fn straighten(&self, way: &[(Vec3, bool)]) -> Vec<Vec3> {
+        let r = self.radius();
+        let end = way[way.len() - 1].0;
+        let foot = |p: &(Vec3, bool)| p.0.truncate() == end.truncate();
+        let last = way.len() - way.iter().rev().take_while(|p| foot(p)).count();
+        let last = last.min(way.len() - 1);
+        let free = |i: usize, j: usize| {
+            let (a, b) = (way[i].0, way[j].0);
+            if way[i..=j].iter().any(|p| p.1) {
+                self.tight(a, b, r)
+            } else {
+                self.clear(a, b, r)
+            }
+        };
+        let (mut corners, mut i) = (vec![way[0].0], 0);
+        while i < last {
+            // Neighbours always fit; reach further while that works.
+            let (mut j, mut jump) = (i + 1, 1);
+            while j < last {
+                let next = (j + jump).min(last);
+                if free(i, next) {
+                    (j, jump) = (next, jump * 2);
+                } else if jump > 1 {
+                    jump /= 2;
+                } else {
+                    break;
                 }
             }
+            corners.push(way[j].0);
+            i = j;
         }
-        false
+        if corners[corners.len() - 1] != end {
+            corners.push(end);
+        }
+        corners
+    }
+
+    /// A shaft from a contact down to the part itself: its head, the shaft and
+    /// the tip it stands on.
+    fn landing(&self, a: &Anchor) -> Option<((Vec3, Vec3), [Strut; 2])> {
+        let (p, r) = (self.p, self.radius());
+        self.all_heads(a).into_iter().find_map(|head| {
+            let from = head.1;
+            let mut spots = std::iter::once((Vec2::ZERO, 0.0)).chain(beside());
+            spots.find_map(|(to, dist)| {
+                let at = from.truncate() + to;
+                let hits = self.bvh.vertical_hits(at.x, at.y);
+                let (z, _) = (hits.into_iter().rev())
+                    .find(|(z, n)| *z < from.z - dist.max(0.5) && n.z > 0.0)?;
+                [1.0f32, 0.6, 0.35].into_iter().find_map(|scale| {
+                    let neck = at.extend(z + p.tip_length_mm * scale);
+                    let shaft = Strut {
+                        a: from,
+                        b: neck,
+                        radius: r,
+                        lands: false,
+                    };
+                    let tip = Strut {
+                        a: neck,
+                        b: at.extend(z - p.tip_depth_mm),
+                        radius: p.tip_diameter_mm,
+                        lands: true,
+                    };
+                    (neck.z < from.z - dist.max(1e-3)
+                        && self.tight(from, neck, r)
+                        && !tip.collides(self.bvh))
+                    .then_some((head, [shaft, tip]))
+                })
+            })
+        })
     }
 
     /// Greedy highest-first merging (spec 4.3). Returns ids that could not be routed.
@@ -545,6 +704,9 @@ fn grounded(edges: &BTreeSet<([i32; 3], [i32; 3])>) -> BTreeSet<[i32; 3]> {
     seen
 }
 
+/// A contact with the start and end joint of its head.
+type Head<'a> = (&'a Anchor, Vec3, Vec3);
+
 /// Builds the support geometry for `anchors` against the part.
 pub(super) fn build(bvh: &Bvh, anchors: &[Anchor], p: &SupportParams) -> Supports {
     let mut router = Router {
@@ -555,20 +717,19 @@ pub(super) fn build(bvh: &Bvh, anchors: &[Anchor], p: &SupportParams) -> Support
         feet: Vec::new(),
     };
     let mut mesh = Mesh::default();
-    let mut unrouted = Vec::new();
+    let mut lost: Vec<&Anchor> = Vec::new();
     let mut heads = Vec::new();
     let mut cones = Vec::new();
     let sides = p.strut_sides;
 
     let mut order: Vec<&Anchor> = anchors.iter().collect();
     order.sort_by_key(|a| a.id);
-    let fits: Vec<_> = order.par_iter().map(|a| router.head(a)).collect();
+    let fits: Vec<_> = (order.par_iter())
+        .map(|a| router.heads(a, &router.usual(a)).next())
+        .collect();
     for (a, fit) in order.into_iter().zip(fits) {
         let Some((start, end)) = fit else {
-            unrouted.push(Unrouted {
-                id: a.id,
-                pos: a.pos,
-            });
+            lost.push(a);
             continue;
         };
         cones.push((a, start, end));
@@ -591,17 +752,25 @@ pub(super) fn build(bvh: &Bvh, anchors: &[Anchor], p: &SupportParams) -> Support
     let lattice = lattice && rest.len() < total;
     let merge = matches!(p.mode, Mode::Auto | Mode::Tree | Mode::Lattice);
     let failed = router.trees(&rest, merge);
-    for id in failed {
-        let pos = anchors
-            .iter()
-            .find(|a| a.id == id)
-            .map_or(Vec3::ZERO, |a| a.pos);
-        unrouted.push(Unrouted { id, pos });
-    }
+    lost.extend(anchors.iter().filter(|a| failed.contains(&a.id)));
     // A head without a shaft would float, so only routed ones are built.
-    cones.retain(|(a, ..)| !unrouted.iter().any(|u| u.id == a.id));
+    cones.retain(|(a, ..)| !failed.contains(&a.id));
+    cones.extend(router.detours(&mut lost, merge));
+    if p.allow_part_landing {
+        let found: Vec<_> = lost.par_iter().map(|a| router.landing(a)).collect();
+        let mut found = found.into_iter();
+        lost.retain(|&a| {
+            let Some(((start, end), struts)) = found.next().flatten() else {
+                return true;
+            };
+            cones.push((a, start, end));
+            router.joints.push((struts[0].b, struts[0].radius));
+            router.struts.extend(struts);
+            false
+        });
+    }
     for (a, start, end) in cones {
-        let tip_r = a.tip_diameter.unwrap_or(p.tip_diameter_mm) / 2.0;
+        let tip_r = router.tip_diameter(a) / 2.0;
         let base_r = (p.tip_base_diameter_mm / 2.0).max(tip_r);
         frustum(&mut mesh, start, end, tip_r, base_r, sides);
         if p.ball_diameter_mm > 0.0 {
@@ -643,7 +812,13 @@ pub(super) fn build(bvh: &Bvh, anchors: &[Anchor], p: &SupportParams) -> Support
         p.base_height_mm,
         p.base_slot_angle_deg,
     );
-    unrouted.sort_by_key(|u| u.id);
+    lost.sort_by_key(|a| a.id);
+    let unrouted = (lost.into_iter())
+        .map(|a| Unrouted {
+            id: a.id,
+            pos: a.pos,
+        })
+        .collect();
     Supports {
         mesh,
         struts: router.struts,

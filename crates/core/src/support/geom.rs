@@ -115,6 +115,10 @@ impl Bvh {
         Bvh { nodes, tris }
     }
 
+    pub(super) fn bounds(&self) -> Option<Aabb> {
+        (!self.tris.is_empty()).then(|| bb_of(&self.tris))
+    }
+
     /// Calls `f` for every triangle in boxes accepted by `test`; stops when `f` returns true.
     fn walk(&self, test: impl Fn(&Aabb) -> bool, mut f: impl FnMut(&[Vec3; 3]) -> bool) -> bool {
         if self.tris.is_empty() {
@@ -149,6 +153,14 @@ impl Bvh {
         self.walk(
             |bb| near_box(a, b, r, bb),
             |t| near_box(a, b, r, &bb_of([t])) && seg_tri_dist(a, b, t) < r,
+        )
+    }
+
+    /// Whether the surface comes within `r` of `p`.
+    pub(super) fn near(&self, p: Vec3, r: f32) -> bool {
+        self.walk(
+            |bb| p.distance_squared(p.clamp(bb.min, bb.max)) <= r * r,
+            |t| closest_on_tri(p, t).distance_squared(p) <= r * r,
         )
     }
 

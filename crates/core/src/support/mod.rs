@@ -18,6 +18,7 @@
 //! ```
 
 mod detect;
+mod detour;
 pub mod geom;
 mod params;
 mod route;
@@ -951,11 +952,7 @@ pub fn validate_on(on: &Surface, set: &SupportSet, supports: &Supports) -> Repor
     report.collisions = supports
         .struts
         .par_iter()
-        .filter(|s| {
-            // A landing strut may touch at its lower end only.
-            let b = if s.lands { s.a.lerp(s.b, 0.5) } else { s.b };
-            bvh.capsule_hits(s.a, b, s.radius * 0.98) || bvh.inside((s.a + b) * 0.5)
-        })
+        .filter(|s| s.collides(bvh))
         .copied()
         .collect();
     report.weak_layers = load_walk(part, p, &held, None)

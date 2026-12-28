@@ -210,8 +210,11 @@ fn deterministic_across_thread_counts() {
             .build()
             .unwrap()
             .install(|| {
-                let (set, sup, ..) = run(&organic(), Mode::Auto);
-                (set, sup.mesh)
+                // The second one needs long ways round the part.
+                [organic(), shelter(40.0)].map(|model| {
+                    let (set, sup, ..) = run(&model, Mode::Auto);
+                    (set, sup.mesh)
+                })
             })
     };
     assert!(once(1) == once(4));
@@ -412,4 +415,67 @@ fn contacts_off_the_part_are_dropped_and_reported() {
     // Lifting the part takes the contacts along.
     set.shift_z(3.0);
     assert_eq!(set.build(&lift(&part, 8.0)).unrouted.len(), 2);
+}
+
+/// A ceiling on a post at the edge of a floor as wide as the ceiling, `gap` above it.
+fn shelter(gap: f32) -> Mesh {
+    join(&[
+        boxed(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 2.0)),
+        boxed(
+            Vec3::new(-20.0, -20.0, 1.0),
+            Vec3::new(-17.0, 20.0, gap + 3.0),
+        ),
+        boxed(
+            Vec3::new(-20.0, -20.0, gap + 2.0),
+            Vec3::new(20.0, 20.0, gap + 4.0),
+        ),
+    ])
+}
+
+#[test]
+fn supports_go_a_long_way_round_the_part() {
+    // From the middle it is 20 mm to the edge of the floor.
+    for mode in [Mode::Auto, Mode::Tree, Mode::Bar] {
+        let (set, sup, r, part) = run(&shelter(40.0), mode);
+        assert!(r.unrouted.is_empty(), "{mode:?}: {} lost", r.unrouted.len());
+        assert!(r.islands.is_empty() && r.collisions.is_empty(), "{mode:?}");
+        assert!(dangling(&part, &set, &sup).is_empty(), "{mode:?}");
+        assert!(sup.struts.iter().all(|s| !s.lands), "{mode:?}");
+        // No long piece leans more than 45 degrees, give or take one step.
+        for s in sup.struts.iter().filter(|s| s.a.distance(s.b) > 2.0) {
+            let lean = (s.a - s.b).truncate().length() / (s.a.z - s.b.z).abs();
+            assert!(lean < 1.15, "{mode:?}: {s:?}");
+        }
+    }
+}
+
+#[test]
+fn supports_stand_on_the_part_only_when_allowed_and_without_touching_it() {
+    // The middle is too far from the edge for 45 degrees; a ball makes the floor uneven.
+    let ball = uv_sphere(6.0, 48, 24);
+    let model = join(&[shelter(12.0), ball]);
+    let (_, sup, r, _) = run(&model, Mode::Tree);
+    assert!(!r.unrouted.is_empty());
+    assert!(sup.struts.iter().all(|s| !s.lands));
+
+    for preset in [Preset::Light, Preset::Medium, Preset::Heavy] {
+        let params = SupportParams {
+            allow_part_landing: true,
+            ..SupportParams::preset(preset)
+        };
+        // Low enough that a full-length head ends just above the floor.
+        let low = params.tip_length_mm + params.strut_diameter_mm / 2.0 + 0.15;
+        for (gap, model) in [(12.0, &model), (low, &shelter(low))] {
+            let part = lift(model, params.z_lift_mm);
+            let set = SupportSet::generate(&part, params.clone()).unwrap();
+            let sup = set.build(&part);
+            let r = validate(&part, &set, &sup);
+            let case = format!("{preset:?}, gap {gap}");
+            assert!(sup.struts.iter().any(|s| s.lands), "{case}");
+            assert!(r.unrouted.is_empty(), "{case}: {:?}", r.unrouted);
+            assert!(r.collisions.is_empty(), "{case}: {:?}", r.collisions);
+            assert!(r.islands.is_empty(), "{case}: {:?}", r.islands);
+            assert!(dangling(&part, &set, &sup).is_empty(), "{case}");
+        }
+    }
 }

@@ -4,15 +4,16 @@ Searched 2026-12-27. Ordered by expected benefit for this program. "Abstract" me
 
 ## 1. Route supports out of concavities
 
-- **Now:** contacts without a free way to the plate get no support. Measured with `sslicer support`, default settings:
+- **Done 2026-12-27**, with a sweep of the free space instead of the method in the paper. Measured with default settings, before and after:
 
 | Part | Contacts | Without support | Unsupported islands | Same, landing on the part allowed |
 |---|---|---|---|---|
-| `obj_1_77da…` (1.5M triangles) | 6394 | 759 | 180 | 361 and 94, with 120 collisions |
-| `obj_1_Assembly` | 3338 | 190 | 3 | 50 and 1, with 6 collisions |
+| `obj_1_77da…` (1.5M triangles) | 6394 | 759, now 265 | 180, now 50 | 361 and 94, now 62 and 8 |
+| `obj_1_Assembly` | 3338 | 190, now 97 | 3, now 1 | 50 and 1, now 14 and 0 |
 
+- Landing on the part made 120 and 6 collisions, now none.
 - **Paper:** ET-Sup sorts contacts into clear, obstructed and enclosed, and links obstructed ones to clear ones so that they still reach the plate. It has no solution for enclosed ones, and its long thin trunks can be unstable.[2]
-- **Change:** `support/route.rs` now tries a sideways step in 16 directions. Replace that with a search through free space towards already routed contacts.
+- **Left:** contacts straight above the part with no way out at 45° can only stand on the part. In gaps under about 1.5 mm nothing fits.
 
 ## 2. Correct the size of the print
 

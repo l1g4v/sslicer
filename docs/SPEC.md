@@ -226,8 +226,10 @@ Greedy merging in the family of Vanek et al., who build supports progressively w
 1. Put all head ends in a queue, highest first. Ties go to the lower id.
 2. For the top item, find the partner within 10 mm with the cheapest merge point, at most 45° from vertical.
 3. Accept if the capsule of radius `r + clearance` misses the part and the merge is shorter than two separate shafts.
-4. Otherwise drop straight to the plate. If blocked, try 16 directions sideways, then land on the part only if allowed, then report the anchor as unroutable.
-5. Merged radius: `r = max(strut/2, sqrt(r1² + r2²))`, capped at 2 times the strut radius.
+4. Otherwise drop straight to the plate. If blocked, try one jog in 16 directions.
+5. Contacts still left share one sweep of the free space around the part, in 0.5 mm cubes from the plate up. It gives each cube its cheapest way down, at most about 45° from vertical; narrow places cost more. The head may tilt any way within its limit. A contact first joins a shaft already found this way, until the tips on it add up to the area of the shaft.
+6. What has no way down stands on the part if allowed, on a tip like the one at the contact, and must not touch the part anywhere else. Otherwise report the anchor as unroutable.
+7. Merged radius: `r = max(strut/2, sqrt(r1² + r2²))`, capped at 2 times the strut radius.
 
 Check Euler buckling on unbraced lengths and add bracing where it fails.
 
