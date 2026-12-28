@@ -13,7 +13,7 @@ Searched 2026-12-27. Ordered by expected benefit for this program. "Abstract" me
 
 - Landing on the part made 120 and 6 collisions, now none.
 - **Paper:** ET-Sup sorts contacts into clear, obstructed and enclosed, and links obstructed ones to clear ones so that they still reach the plate. It has no solution for enclosed ones, and its long thin trunks can be unstable.[2]
-- **Left:** contacts straight above the part with no way out at 45° can only stand on the part. In gaps under about 1.5 mm nothing fits.
+- **Left:** contacts straight above the part with no way out at 45° can only stand on the part. In gaps under about 1.4 mm (Medium) nothing fits; those are now listed as a warning.
 
 ## 2. Correct the size of the print
 

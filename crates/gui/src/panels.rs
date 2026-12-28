@@ -2003,6 +2003,13 @@ impl App {
                     r.unsupported_minima.iter().copied().map(Go::Spot).collect(),
                 );
                 add(
+                    ProblemKind::NoRoom,
+                    r.no_room.len(),
+                    "overhang has no room for supports",
+                    "overhangs have no room for supports",
+                    r.no_room.iter().copied().map(Go::Spot).collect(),
+                );
+                add(
                     ProblemKind::Unrouted,
                     r.unrouted.len(),
                     "contact could not reach the plate",

@@ -7,7 +7,7 @@ use rayon::prelude::*;
 
 use super::detour::Ways;
 use super::geom::{Bvh, append, base_plate, frustum, hull};
-use super::{Anchor, Cross, Mode, SupportParams, Supports, Unrouted};
+use super::{Anchor, Cross, Kind, Mode, SupportParams, Supports, Unrouted};
 use crate::mesh::{Mesh, primitives::uv_sphere};
 
 /// One cylindrical member from `a` to `b` (`a` is the upper end for shafts).
@@ -52,7 +52,17 @@ struct Router<'a> {
     feet: Vec<Vec2>,
 }
 
-impl Router<'_> {
+impl<'r> Router<'r> {
+    fn new(bvh: &'r Bvh, p: &'r SupportParams) -> Router<'r> {
+        Router {
+            bvh,
+            p,
+            struts: Vec::new(),
+            joints: Vec::new(),
+            feet: Vec::new(),
+        }
+    }
+
     fn base(&self) -> f32 {
         self.p.base_height_mm
     }
@@ -87,17 +97,19 @@ impl Router<'_> {
         a.tip_diameter.unwrap_or(self.p.tip_diameter_mm)
     }
 
-    /// Start and end joint of the heads along `dirs` that fit, longest first.
-    fn heads(&self, a: &Anchor, dirs: &[Vec3]) -> impl Iterator<Item = (Vec3, Vec3)> {
+    /// Start and end joint of the heads along `dirs` that fit, longest first, with
+    /// a radius of `room` free around the end joint.
+    fn heads(&self, a: &Anchor, dirs: &[Vec3], room: f32) -> impl Iterator<Item = (Vec3, Vec3)> {
         let p = self.p;
         let tip_r = self.tip_diameter(a) / 2.0;
         let base_r = (p.tip_base_diameter_mm / 2.0).max(tip_r);
-        let sizes = [1.0f32, 0.6, 0.35].into_iter();
-        let all = sizes.flat_map(move |scale| dirs.iter().map(move |&dir| (scale, dir)));
+        let all = ([1.0f32, 0.6, 0.35].into_iter())
+            .flat_map(move |scale| dirs.iter().map(move |&dir| (scale, dir)));
         all.filter_map(move |(scale, dir)| {
             let end = a.pos + dir * p.tip_length_mm * scale;
             // Outside the contact zone the cone must not touch the part.
             let fits = end.z >= self.base()
+                && !self.bvh.capsule_hits(end, end, room)
                 && (3..=8).all(|i| {
                     let t = i as f32 / 8.0;
                     let q = a.pos.lerp(end, t);
@@ -127,9 +139,9 @@ impl Router<'_> {
         [n, down]
     }
 
-    /// Every head that fits, tilted any way allowed. The usual ones come first,
-    /// then those closest to the surface normal.
-    fn all_heads(&self, a: &Anchor) -> Vec<(Vec3, Vec3)> {
+    /// Every direction a head may take. The usual ones come first, then those
+    /// closest to the surface normal.
+    fn all_dirs(&self, a: &Anchor) -> Vec<Vec3> {
         let usual = self.usual(a);
         let mut more: Vec<Vec3> = (0..36)
             .map(|i| {
@@ -139,7 +151,13 @@ impl Router<'_> {
             })
             .collect();
         more.sort_by(|x, y| usual[0].dot(*y).total_cmp(&usual[0].dot(*x)));
-        self.heads(a, &[&usual[..], &more].concat()).collect()
+        [&usual[..], &more].concat()
+    }
+
+    /// Every head that fits and leaves room for a shaft.
+    fn all_heads(&self, a: &Anchor) -> Vec<(Vec3, Vec3)> {
+        let room = self.radius() + 0.05;
+        self.heads(a, &self.all_dirs(a), room).collect()
     }
 
     /// Straight down, else with one jog sideways.
@@ -307,7 +325,8 @@ impl Router<'_> {
                 let hits = self.bvh.vertical_hits(at.x, at.y);
                 let (z, _) = (hits.into_iter().rev())
                     .find(|(z, n)| *z < from.z - dist.max(0.5) && n.z > 0.0)?;
-                [1.0f32, 0.6, 0.35].into_iter().find_map(|scale| {
+                // The middle of the shortest tip may be too thick to clear the part.
+                [1.0f32, 0.6, 0.4, 0.35].into_iter().find_map(|scale| {
                     let neck = at.extend(z + p.tip_length_mm * scale);
                     let shaft = Strut {
                         a: from,
@@ -704,18 +723,27 @@ fn grounded(edges: &BTreeSet<([i32; 3], [i32; 3])>) -> BTreeSet<[i32; 3]> {
     seen
 }
 
+/// Whether any head fits at a surface point and leaves room for a shaft.
+pub(super) fn has_room(bvh: &Bvh, p: &SupportParams, pos: Vec3, normal: Vec3) -> bool {
+    let a = Anchor {
+        id: 0,
+        pos,
+        normal,
+        kind: Kind::Overhang,
+        tip_diameter: None,
+        locked: false,
+    };
+    let router = Router::new(bvh, p);
+    let room = router.radius() + 0.05;
+    (router.heads(&a, &router.all_dirs(&a), room).next()).is_some()
+}
+
 /// A contact with the start and end joint of its head.
 type Head<'a> = (&'a Anchor, Vec3, Vec3);
 
 /// Builds the support geometry for `anchors` against the part.
 pub(super) fn build(bvh: &Bvh, anchors: &[Anchor], p: &SupportParams) -> Supports {
-    let mut router = Router {
-        bvh,
-        p,
-        struts: Vec::new(),
-        joints: Vec::new(),
-        feet: Vec::new(),
-    };
+    let mut router = Router::new(bvh, p);
     let mut mesh = Mesh::default();
     let mut lost: Vec<&Anchor> = Vec::new();
     let mut heads = Vec::new();
@@ -725,7 +753,7 @@ pub(super) fn build(bvh: &Bvh, anchors: &[Anchor], p: &SupportParams) -> Support
     let mut order: Vec<&Anchor> = anchors.iter().collect();
     order.sort_by_key(|a| a.id);
     let fits: Vec<_> = (order.par_iter())
-        .map(|a| router.heads(a, &router.usual(a)).next())
+        .map(|a| router.heads(a, &router.usual(a), 0.0).next())
         .collect();
     for (a, fit) in order.into_iter().zip(fits) {
         let Some((start, end)) = fit else {

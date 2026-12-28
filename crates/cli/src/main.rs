@@ -422,11 +422,12 @@ fn print_report(r: &support::Report, lattice: bool) {
         r.support_volume_mm3
     );
     println!(
-        "unsupported islands {}, unsupported minima {}, weak layers {}, unrouted {}, collisions {}, tiny islands ignored {}",
+        "unsupported islands {}, unsupported minima {}, weak layers {}, unrouted {}, no room {}, collisions {}, tiny islands ignored {}",
         r.islands.len(),
         r.unsupported_minima.len(),
         r.weak_layers.len(),
         r.unrouted.len(),
+        r.no_room.len(),
         r.collisions.len(),
         r.tiny_islands
     );
@@ -438,6 +439,9 @@ fn print_report(r: &support::Report, lattice: bool) {
     }
     for u in &r.unrouted {
         println!("  unrouted anchor {} at {:.2}", u.id, u.pos);
+    }
+    for pos in &r.no_room {
+        println!("  no room for supports at {pos:.2}");
     }
     for (layer, demand, capacity) in &r.weak_layers {
         println!("  weak layer {layer}: needs {demand:.2} N, holds {capacity:.2} N");

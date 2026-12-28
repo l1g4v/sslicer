@@ -479,3 +479,55 @@ fn supports_stand_on_the_part_only_when_allowed_and_without_touching_it() {
         }
     }
 }
+
+#[test]
+fn low_ceilings_get_short_contacts_or_a_warning() {
+    for preset in [Preset::Light, Preset::Medium, Preset::Heavy] {
+        let (mut short, mut warned) = (0, 0);
+        for gap in [0.2, 1.1, 1.7, 2.2] {
+            let params = SupportParams {
+                allow_part_landing: true,
+                cell_mm: 0.2,
+                layer_height_mm: 0.1,
+                ..SupportParams::preset(preset)
+            };
+            let part = lift(&shelter(gap), params.z_lift_mm);
+            let set = SupportSet::generate(&part, params.clone()).unwrap();
+            let sup = set.build(&part);
+            let r = validate(&part, &set, &sup);
+            let case = format!("{preset:?}, gap {gap}");
+
+            let z = params.z_lift_mm + gap + 2.0;
+            let on_ceiling: Vec<Vec3> = (set.anchors.iter().map(|a| a.pos))
+                .filter(|p| (p.z - z).abs() < 0.01)
+                .collect();
+            let bare = (-15..=19)
+                .flat_map(|x| (-19..=19).map(move |y| Vec3::new(x as f32, y as f32, z)))
+                .filter(|q| !on_ceiling.iter().any(|a| a.distance(*q) < 3.0))
+                .count();
+            // The ceiling is one area, however many spots of it are bare.
+            assert_eq!(
+                r.no_room.len(),
+                usize::from(bare > 0),
+                "{case}: {bare} bare"
+            );
+            assert!(r.no_room.iter().all(|p| (p.z - z).abs() < 0.01), "{case}");
+            assert!(r.collisions.is_empty(), "{case}");
+            warned += r.no_room.len();
+            short += usize::from(bare == 0 && gap < params.tip_length_mm);
+        }
+        assert!(short > 0 && warned > 0, "{preset:?}: {short} {warned}");
+    }
+}
+
+#[test]
+fn a_gap_along_a_wall_is_no_warning() {
+    // A ledge 0.8 mm wide over a floor 0.5 mm below; the wall holds it.
+    let part = join(&[
+        boxed(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 2.0)),
+        boxed(Vec3::new(-20.0, -20.0, 1.0), Vec3::new(-10.0, 20.0, 8.0)),
+        boxed(Vec3::new(-11.0, -20.0, 2.5), Vec3::new(-9.2, 20.0, 8.0)),
+    ]);
+    let (_, _, r, _) = run(&part, Mode::Auto);
+    assert!(r.no_room.is_empty(), "{:?}", r.no_room);
+}

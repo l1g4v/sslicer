@@ -170,6 +170,7 @@ impl Item {
             let r = &mut s.report;
             r.islands.iter_mut().for_each(|i| i.pos = at(i.pos));
             r.unsupported_minima.iter_mut().for_each(|p| *p = at(*p));
+            r.no_room.iter_mut().for_each(|p| *p = at(*p));
             r.unrouted.iter_mut().for_each(|u| u.pos = at(u.pos));
             for c in &mut r.collisions {
                 (c.a, c.b) = (at(c.a), at(c.b));

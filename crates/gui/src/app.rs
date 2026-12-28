@@ -62,6 +62,7 @@ pub enum Tool {
 pub enum ProblemKind {
     Islands,
     LowPoints,
+    NoRoom,
     Unrouted,
     Collisions,
 }

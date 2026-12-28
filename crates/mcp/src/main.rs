@@ -415,6 +415,7 @@ fn describe(item: &Item, printer: Option<&Printer>) -> Value {
             "volume_ml": r.support_volume_mm3 / 1000.0,
             "unsupported_islands": r.islands.len(),
             "unsupported_low_points": r.unsupported_minima.len(),
+            "overhangs_without_room_for_supports": r.no_room.len(),
             "weak_layers": r.weak_layers.len(),
             "collisions": r.collisions.len(),
             "anchors_without_support": r.unrouted.iter().map(|u| u.id).collect::<Vec<_>>(),

@@ -139,6 +139,9 @@ pub struct Report {
     /// Layers where holding capacity is below peel demand: `(layer, demand N, capacity N)`.
     pub weak_layers: Vec<(u32, f32, f32)>,
     pub unrouted: Vec<Unrouted>,
+    /// Overhangs with too little room below for a contact and nothing nearby
+    /// that holds them, one position each.
+    pub no_room: Vec<Vec3>,
     pub anchor_count: usize,
     /// Union volume of supports and raft, mm³.
     pub support_volume_mm3: f32,
@@ -209,6 +212,27 @@ impl Near {
     fn any(&self, p: Vec3, spacing: f32) -> bool {
         self.blocker(p, spacing).is_some()
     }
+}
+
+/// One position for each group of `points` that lie within about `side`.
+fn areas(points: &[Vec3], side: f32) -> Vec<Vec3> {
+    let mut near = Near::new(side, &[]);
+    points.iter().for_each(|p| near.insert(*p));
+    let mut out = Vec::new();
+    for p in points {
+        let (mut stack, mut area) = (vec![near.cube(*p)], Vec::new());
+        while let Some(c) = stack.pop() {
+            let Some(here) = near.cubes.remove(&c) else {
+                continue;
+            };
+            area.extend(here);
+            stack.extend((0..27).map(|i| c + IVec3::new(i % 3, i / 3 % 3, i / 9) - IVec3::ONE));
+        }
+        let mean = area.iter().sum::<Vec3>() / area.len().max(1) as f32;
+        let far = |p: &Vec3| p.distance_squared(mean);
+        out.extend(area.into_iter().min_by(|a, b| far(a).total_cmp(&far(b))));
+    }
+    out
 }
 
 /// Translates the part so its lowest point sits at `z`.
@@ -343,11 +367,7 @@ impl SupportSet {
         self.anchors
             .retain(|a| a.locked || a.kind == Kind::Manual || !region.contains(a.pos));
         let p = self.params.clone();
-        // No smaller than the widest check, or that check would visit many cubes.
-        let widest = (p.anchor_distance_mm)
-            .max(p.border_anchor_distance_mm)
-            .max(p.lowest_anchor_distance_mm);
-        let mut near = Near::new(3.0 * widest, &self.anchors);
+        let mut near = self.near();
         if p.mode == Mode::Grid {
             self.grid_baseline(on, &mut near, region);
             return Ok(());
@@ -374,24 +394,57 @@ impl SupportSet {
                 .map(|s| {
                     !self.blocked(region, s.pos)
                         && !near.any(s.pos, s.spacing)
-                        && self.fits(&on.bvh, s.pos, s.normal, Kind::Overhang)
+                        && self.fits(&on.bvh, s.pos, s.normal, Kind::Overhang, false)
                 })
                 .collect();
             for (s, _) in ahead.iter().zip(open).filter(|(_, open)| *open) {
                 if !near.any(s.pos, s.spacing) {
-                    let kind = if s.border {
-                        Kind::Border
-                    } else {
-                        Kind::Overhang
-                    };
-                    self.insert(s.pos, s.normal, kind);
+                    self.insert(s.pos, s.normal, s.kind());
                     near.insert(s.pos);
                 }
+            }
+        }
+        // Low gaps take short heads, but only where nothing else holds the part.
+        for (s, fits) in self.bare(on, &near, region, samples) {
+            if fits && !near.any(s.pos, s.spacing) {
+                self.insert(s.pos, s.normal, s.kind());
+                near.insert(s.pos);
             }
         }
         self.load_pass(on, &mut near, region);
         // ponytail: no prune pass; greedy spacing rarely over-places. Add if contact counts matter more.
         Ok(())
+    }
+
+    /// The samples that no contact and no wall holds, each with whether a contact
+    /// has room there.
+    fn bare(
+        &self,
+        on: &Surface,
+        near: &Near,
+        region: Region,
+        samples: Vec<Sample>,
+    ) -> Vec<(Sample, bool)> {
+        // Halfway between two contacts nothing holds the part either.
+        let reach = self.params.anchor_distance_mm / 2.0;
+        (samples.into_par_iter())
+            .filter(|s| {
+                !self.blocked(region, s.pos)
+                    && !near.any(s.pos, s.spacing)
+                    && detect::exposed(&on.bvh, s.pos, s.normal)
+                    && !detect::held_by_wall(&on.bvh, s.pos, s.normal, reach)
+            })
+            .map(|s| (s, self.fits(&on.bvh, s.pos, s.normal, s.kind(), true)))
+            .collect()
+    }
+
+    fn near(&self) -> Near {
+        let p = &self.params;
+        // No smaller than the widest check, or that check would visit many cubes.
+        let widest = (p.anchor_distance_mm)
+            .max(p.border_anchor_distance_mm)
+            .max(p.lowest_anchor_distance_mm);
+        Near::new(3.0 * widest, &self.anchors)
     }
 
     fn blocked(&self, region: Region, pos: Vec3) -> bool {
@@ -400,8 +453,9 @@ impl SupportSet {
             || self.tombstones.iter().any(|t| t.distance(pos) < 0.5)
     }
 
-    /// Whether a contact head has room at a surface point.
-    fn fits(&self, bvh: &Bvh, pos: Vec3, n: Vec3, kind: Kind) -> bool {
+    /// Whether a contact head has room at a surface point: one of full length, or
+    /// any if `short`.
+    fn fits(&self, bvh: &Bvh, pos: Vec3, n: Vec3, kind: Kind, short: bool) -> bool {
         // A head needs open space below the contact.
         let probe =
             pos + (n + Vec3::NEG_Z).normalize_or(Vec3::NEG_Z) * self.params.tip_length_mm * 0.35;
@@ -415,8 +469,11 @@ impl SupportSet {
         if matches!(kind, Kind::Overhang | Kind::Border | Kind::Load) {
             let end =
                 pos + (n + Vec3::NEG_Z * 2.0).normalize_or(Vec3::NEG_Z) * self.params.tip_length_mm;
+            let clear = !bvh.capsule_hits(end, end, self.params.strut_diameter_mm / 2.0 + 0.05);
+            // An end that is clear because it lies inside the solid proves nothing.
             return detect::exposed(bvh, pos, n)
-                && !bvh.capsule_hits(end, end, self.params.strut_diameter_mm / 2.0 + 0.05);
+                && (clear && !bvh.inside(end)
+                    || (clear || short) && route::has_room(bvh, &self.params, pos, n));
         }
         true
     }
@@ -433,7 +490,10 @@ impl SupportSet {
         kind: Kind,
         spacing: f32,
     ) -> bool {
-        if self.blocked(region, pos) || near.any(pos, spacing) || !self.fits(bvh, pos, n, kind) {
+        if self.blocked(region, pos)
+            || near.any(pos, spacing)
+            || !self.fits(bvh, pos, n, kind, true)
+        {
             return false;
         }
         self.insert(pos, n, kind);
@@ -949,6 +1009,14 @@ pub fn validate_on(on: &Surface, set: &SupportSet, supports: &Supports) -> Repor
         .map(|m| m.pos)
         .filter(|m| !held.iter().any(|a| a.pos.distance(*m) <= 0.5))
         .collect();
+    let near = set.near();
+    let samples = detect::overhang_samples(part, p, &on.minima, &near, None);
+    // Where a contact would fit, it was deleted or never asked for.
+    let bare: Vec<Vec3> = (set.bare(on, &near, Region::ALL, samples).iter())
+        .filter(|(_, fits)| !fits)
+        .map(|(s, _)| s.pos)
+        .collect();
+    report.no_room = areas(&bare, p.lowest_anchor_distance_mm);
     report.collisions = supports
         .struts
         .par_iter()

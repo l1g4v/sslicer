@@ -18,7 +18,7 @@ World space, mm, plate at Z=0. Pass the part already lifted (`lift(&mesh, params
 | `set.select(Region)`, `regenerate(&part, Region)`, `reset_region(Region)` | region edits; manual and locked anchors stay, deletions are remembered |
 | `set.zones.push(Region)` | no-support zone (applies on next regenerate) |
 | `set.build(&part) -> Supports { mesh, struts, lattice, unrouted }` | geometry (closed shells, union by non-zero winding) |
-| `validate(&part, &set, &supports) -> Report` | islands, minima, collisions, weak layers, unrouted, union volume |
+| `validate(&part, &set, &supports) -> Report` | islands, minima, overhangs without room, collisions, weak layers, unrouted, union volume |
 | `Surface::new(&part)`, then `regenerate_on`, `build_on`, `validate_on` | the same three steps, preparing the part only once |
 
 `SupportSet` is serde (TOML/JSON); persist it, not the mesh.
@@ -76,8 +76,12 @@ sorting triangles; the rest grows with the outline length of all layers, not wit
 - Contacts that cannot be routed, or lie over 2 mm off the part, get no geometry at all, and are
   reported as unrouted. Where some have no short way to the plate, the search for a longer one adds
   1 to 2 s.
-- Overhangs get contacts only where a full-length head and a shaft fit below. In lower gaps (under
-  about 2.5 mm with Medium, 3.3 mm with Heavy) they get none, and no warning. Islands are not affected.
+- Under a low overhang the head is shortened or tilted, but only where neither a contact nor a wall or
+  bend within half the contact distance holds the surface. `Report::no_room` lists overhangs where no
+  head fits at all: flat gaps under about 1 mm with Light, 1.4 mm with Medium, 1.7 mm with Heavy.
+- Just above that height a contact fits but cannot stand on the part below, so it is reported as
+  unrouted. Flat gaps from about 1.1 mm (Light), 1.7 mm (Medium) and 2 mm (Heavy) work with landing on.
+  Measured under a 40 mm ceiling.
 - A lattice node counts as held only by a path that goes down all the way to the raft. Tips on
   other nodes move to trees.
 - `find_cups` warns about suction cups; they do not add to the load model.

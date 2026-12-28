@@ -372,6 +372,16 @@ pub struct Sample {
     pub border: bool,
 }
 
+impl Sample {
+    pub fn kind(&self) -> super::Kind {
+        if self.border {
+            super::Kind::Border
+        } else {
+            super::Kind::Overhang
+        }
+    }
+}
+
 /// Cosine of 30 degrees: faces closer than this form one smooth surface.
 const SMOOTH_COS: f32 = 0.866;
 
@@ -388,6 +398,20 @@ fn by_zyx(a: &Vec3, b: &Vec3) -> std::cmp::Ordering {
 /// Down-facing, not on the plate and not buried in another shell.
 pub fn exposed(bvh: &Bvh, p: Vec3, n: Vec3) -> bool {
     p.z > 0.1 && !bvh.inside(p + n * 0.02)
+}
+
+/// Whether the part itself holds a down-facing point: a wall or a bend within
+/// `reach`, which is solid just under the plane of the face. A gap below that is
+/// thinner than 0.1 mm counts as solid; resin cures through it.
+pub fn held_by_wall(bvh: &Bvh, p: Vec3, n: Vec3, reach: f32) -> bool {
+    (1..=5).any(|ring| {
+        (0..16).any(|i| {
+            let to = Vec2::from_angle(std::f32::consts::TAU * i as f32 / 16.0);
+            let to = to * reach * ring as f32 / 5.0;
+            let plane = -n.truncate().dot(to) / n.z;
+            bvh.inside(p + to.extend(plane - 0.1))
+        })
+    })
 }
 
 /// A lowest point of the surface.
