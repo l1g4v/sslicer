@@ -1661,7 +1661,10 @@ impl App {
                 + usize::from(p.diamond_angle_deg != d.diamond_angle_deg)
                 + usize::from(p.branch_max_mm != d.branch_max_mm)
                 + usize::from(p.height_width_ratio != d.height_width_ratio)
-                + usize::from(p.max_extend != d.max_extend);
+                + usize::from(p.max_extend != d.max_extend)
+                + usize::from(p.lattice_rotate_deg != d.lattice_rotate_deg)
+                + usize::from(p.lattice_taper != d.lattice_taper)
+                + usize::from(p.branch_min_mm != d.branch_min_mm);
             egui::CollapsingHeader::new(group_heading("Lattice", n))
                 .id_salt("Lattice")
                 .show(ui, |ui| {
@@ -1688,6 +1691,16 @@ impl App {
                         );
                         marked_number(
                             ui,
+                            "Lattice rotation",
+                            "Turns the diamond grid around the Z axis",
+                            &mut p.lattice_rotate_deg,
+                            0.0,
+                            90.0,
+                            "°",
+                            d.lattice_rotate_deg,
+                        );
+                        marked_number(
+                            ui,
                             "Lattice reach",
                             "Longest branch from a lattice node to a contact",
                             &mut p.branch_max_mm,
@@ -1695,6 +1708,26 @@ impl App {
                             100.0,
                             " mm",
                             d.branch_max_mm,
+                        );
+                        marked_number(
+                            ui,
+                            "Shortest branch",
+                            "Tip branches shorter than this are avoided when a longer node fits",
+                            &mut p.branch_min_mm,
+                            0.0,
+                            20.0,
+                            " mm",
+                            d.branch_min_mm,
+                        );
+                        marked_number(
+                            ui,
+                            "Lattice taper",
+                            "Extra thickness at the foot: 0 = uniform, 1 = the bottom is twice the top",
+                            &mut p.lattice_taper,
+                            0.0,
+                            1.5,
+                            "",
+                            d.lattice_taper,
                         );
                         marked_count(
                             ui,

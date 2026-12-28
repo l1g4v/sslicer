@@ -2296,7 +2296,7 @@ pub(crate) mod tests {
         }
         let spins =
             |h: &Harness<'_, App>| h.get_all_by_role(egui::accesskit::Role::SpinButton).count();
-        assert_eq!(spins(&h), 30); // And the bracing list and one checkbox.
+        assert_eq!(spins(&h), 33); // And the bracing list and one checkbox.
         h.get_by_label("Lattice cell");
         h.state_mut().params.tip_diameter_mm += 0.1;
         h.run_steps(3);

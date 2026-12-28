@@ -518,10 +518,13 @@ impl<'r> Router<'r> {
         let half = p.diamond_width_mm / 2.0;
         let rise = half * p.diamond_angle_deg.to_radians().tan();
         let (base, r) = (self.base(), self.radius());
+        // Tango `rotateAngle`: the grid may be turned around the Z axis.
+        let (sin, cos) = p.lattice_rotate_deg.to_radians().sin_cos();
         let pos = |n: [i32; 3]| {
+            let (x, y) = (n[0] as f32 * half, n[1] as f32 * half);
             Vec3::new(
-                n[0] as f32 * half,
-                n[1] as f32 * half,
+                x * cos - y * sin,
+                x * sin + y * cos,
                 base + n[2] as f32 * rise,
             )
         };
@@ -530,7 +533,9 @@ impl<'r> Router<'r> {
         let mut rest = Vec::new();
         let mut load: BTreeMap<[i32; 3], u32> = BTreeMap::new();
         for &(id, h) in heads {
-            let (ci, cj) = ((h.x / half).round() as i32, (h.y / half).round() as i32);
+            // Undo the grid turn to find the nearest node indices.
+            let (gx, gy) = (h.x * cos + h.y * sin, -h.x * sin + h.y * cos);
+            let (ci, cj) = ((gx / half).round() as i32, (gy / half).round() as i32);
             let reach = (self.p.branch_max_mm / half).ceil() as i32;
             let top = ((h.z - base) / rise).floor() as i32;
             let mut options = Vec::new();
@@ -551,11 +556,17 @@ impl<'r> Router<'r> {
             }
             options.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
             // Six tips per node look and break off best; dense contacts share
-            // more before any of them has to fall back to a bar.
+            // more before any of them has to fall back to a bar. Tango
+            // `shortSupLength`: stubby branches are avoided when a longer one fits.
             let pick = [6, 16].into_iter().find_map(|limit| {
-                options.iter().copied().find(|(_, n)| {
-                    load.get(n).copied().unwrap_or(0) < limit && self.tight(h, pos(*n), r)
-                })
+                let fits = |o: &(f32, [i32; 3])| {
+                    load.get(&o.1).copied().unwrap_or(0) < limit && self.tight(h, pos(o.1), r)
+                };
+                options
+                    .iter()
+                    .find(|o| o.0 >= p.branch_min_mm && fits(o))
+                    .or_else(|| options.iter().find(|o| fits(o)))
+                    .copied()
             });
             match pick {
                 Some((_, n)) => {
@@ -592,6 +603,11 @@ impl<'r> Router<'r> {
             cells.extend(next.iter().map(|(k, v)| (*k, *v)));
             ring = next;
         }
+        // Taper (Tango cluster `bottomWidth`/`topWidth`): members thicken
+        // towards the foot of the lattice and stay nominal at the top.
+        let span = (cells.values().max().copied().unwrap_or(1).max(1) as f32 * rise).max(1e-3);
+        let member =
+            |z: f32| r * (1.0 + p.lattice_taper * (1.0 - ((z - base) / span).clamp(0.0, 1.0)));
         let mut edges: BTreeSet<([i32; 3], [i32; 3])> = BTreeSet::new();
         for (&(cx, cy), &top) in &cells {
             let (i0, j0) = (2 * cx, 2 * cy);
@@ -620,8 +636,33 @@ impl<'r> Router<'r> {
             }
         }
         edges = (edges.into_par_iter())
-            .filter(|&(a, b)| self.clear(pos(a), pos(b), r))
+            .filter(|&(a, b)| {
+                let (pa, pb) = (pos(a), pos(b));
+                // Structure is decided at the nominal radius so the taper
+                // thickens members without pruning the lower lattice away.
+                self.clear(pa, pb, r)
+            })
             .collect();
+        // Tango `locateOnNeightbor`: a column cut off from the plate may still
+        // stand, straight down on the raft or, when allowed, on the part.
+        let bvh = self.bvh;
+        let drop = |n: [i32; 3]| {
+            let top = pos(n);
+            let land = p.allow_part_landing.then(|| {
+                (bvh.vertical_hits(top.x, top.y).into_iter())
+                    .filter(|(z, up)| up.z > 0.0 && *z > base && *z < top.z)
+                    .map(|(z, _)| z)
+                    .max_by(f32::total_cmp)
+            });
+            let z = land.flatten().unwrap_or(base);
+            let s = Strut {
+                a: top,
+                b: Vec3::new(top.x, top.y, z),
+                radius: member((top.z + z) * 0.5),
+                lands: z > base,
+            };
+            (!s.collides(bvh)).then_some(s)
+        };
         let needed: Vec<[i32; 3]> = tips.iter().map(|t| t.2).collect();
         // Simplify: drop interior members low down, but never disconnect a tip.
         if p.simplify_level >= 2 {
@@ -651,12 +692,12 @@ impl<'r> Router<'r> {
                         && (a[0] / 2 + a[1] / 2) % 2 != 0)
                 }
             });
-            let ok = grounded(&thin);
+            let (ok, _) = grounded(&thin, drop);
             if needed.iter().all(|n| ok.contains(n)) {
                 edges = thin;
             }
         }
-        let ok = grounded(&edges);
+        let (ok, drops) = grounded(&edges, drop);
         // Keep only what carries a tip: walk from tips downwards.
         let mut down: BTreeMap<[i32; 3], Vec<[i32; 3]>> = BTreeMap::new();
         for &(a, b) in &edges {
@@ -677,14 +718,27 @@ impl<'r> Router<'r> {
         }
         for &(a, b) in &edges {
             if used.contains(&a) && used.contains(&b) {
-                self.push(pos(a), pos(b), r);
+                let (pa, pb) = (pos(a), pos(b));
+                self.push(pa, pb, member((pa.z + pb.z) * 0.5));
             }
         }
         for n in &used {
-            self.joints.push((pos(*n), r));
+            let q = pos(*n);
+            self.joints.push((q, member(q.z)));
             if n[2] == 0 {
-                self.foot(pos(*n));
+                self.foot(q);
             }
+        }
+        // Columns cut off from the plate stand on their drop.
+        for s in drops
+            .iter()
+            .filter(|(n, _)| used.contains(*n))
+            .map(|(_, s)| *s)
+        {
+            if !s.lands {
+                self.foot(s.b);
+            }
+            self.struts.push(s);
         }
         for (id, h, n) in tips {
             if used.contains(&n) {
@@ -705,22 +759,43 @@ fn find(set: &mut [usize], mut i: usize) -> usize {
     i
 }
 
-/// Lattice nodes with a path to the plate (level 0) that only ever goes down.
-/// A path that rises first leaves a member hanging until the layers above it.
-fn grounded(edges: &BTreeSet<([i32; 3], [i32; 3])>) -> BTreeSet<[i32; 3]> {
+/// Lattice nodes with a path down that only ever goes down: to the plate
+/// (level 0), or to the foot of a column that `drop` stands on the raft or the
+/// part. A path that rises first leaves a member hanging until the layers above
+/// it. Also returns the drops that ground something.
+fn grounded(
+    edges: &BTreeSet<([i32; 3], [i32; 3])>,
+    drop: impl Fn([i32; 3]) -> Option<Strut>,
+) -> (BTreeSet<[i32; 3]>, BTreeMap<[i32; 3], Strut>) {
     let mut up: BTreeMap<[i32; 3], Vec<[i32; 3]>> = BTreeMap::new();
+    let mut lowest: BTreeMap<(i32, i32), [i32; 3]> = BTreeMap::new();
     for &(a, b) in edges {
         let (lo, hi) = if a[2] < b[2] { (a, b) } else { (b, a) };
         up.entry(lo).or_default().push(hi);
-    }
-    let mut seen = BTreeSet::new();
-    let mut stack: Vec<[i32; 3]> = up.keys().filter(|n| n[2] == 0).copied().collect();
-    while let Some(n) = stack.pop() {
-        if seen.insert(n) {
-            stack.extend(up.get(&n).into_iter().flatten());
+        let e = lowest.entry((lo[0], lo[1])).or_insert(lo);
+        if lo[2] < e[2] {
+            *e = lo;
         }
     }
-    seen
+    let climb = |seen: &mut BTreeSet<[i32; 3]>, mut stack: Vec<[i32; 3]>| {
+        while let Some(n) = stack.pop() {
+            if seen.insert(n) {
+                stack.extend(up.get(&n).into_iter().flatten());
+            }
+        }
+    };
+    let mut seen = BTreeSet::new();
+    climb(
+        &mut seen,
+        up.keys().filter(|n| n[2] == 0).copied().collect(),
+    );
+    // Only columns the plate does not already carry get a drop of their own.
+    let drops: BTreeMap<[i32; 3], Strut> = (lowest.into_values())
+        .filter(|n| !seen.contains(n))
+        .filter_map(|n| Some((n, drop(n)?)))
+        .collect();
+    climb(&mut seen, drops.keys().copied().collect());
+    (seen, drops)
 }
 
 /// Whether any head fits at a surface point and leaves room for a shaft.
@@ -823,13 +898,16 @@ pub(super) fn build(bvh: &Bvh, anchors: &[Anchor], p: &SupportParams) -> Support
         };
         frustum(&mut mesh, s.a, s.b, s.radius, end_r, sides);
     }
+    // Tapered lattice members are thicker at the foot, so the foot cone meets
+    // them at that width.
+    let foot_top = router.radius() * (1.0 + if lattice { p.lattice_taper } else { 0.0 });
     for f in &router.feet {
         frustum(
             &mut mesh,
             f.extend(p.base_height_mm * 0.5),
             f.extend(p.base_height_mm + p.foot_height_mm),
             p.foot_radius_mm,
-            router.radius(),
+            foot_top,
             sides,
         );
     }

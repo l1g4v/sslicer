@@ -78,6 +78,11 @@ took 2 to 7 minutes.
   mode (13 mm for Medium); `Project::generate_supports` and the CLI call it.
 - `auto` builds a lattice when at least 12 contacts are one cell above the raft; lower ones get trees.
 - A node takes 6 tips, or up to 16 where contacts are dense, before a tip falls back to a tree.
+  Tips prefer a node at least `branch_min_mm` away (Tango `shortSupLength`) and take a nearer one
+  only when no farther one fits.
+- `lattice_rotate_deg` turns the grid about Z (Tango `rotateAngle`). `lattice_taper` thickens members
+  linearly towards the raft, to `(1 + taper)` times the strut radius at the foot (Tango cluster
+  `bottomWidth`/`topWidth`); which members exist is decided at the nominal radius.
 - Lattice geometry is inferred; compare with Tango by eye.
 - Contacts that cannot be routed, or lie over 2 mm off the part, get no geometry at all, and are
   reported as unrouted. Where some have no short way to the plate, the search for a longer one adds
@@ -88,9 +93,11 @@ took 2 to 7 minutes.
 - Just above that height a contact fits but cannot stand on the part below, so it is reported as
   unrouted. Flat gaps from about 1.1 mm (Light), 1.7 mm (Medium) and 2 mm (Heavy) work with landing on.
   Measured under a 40 mm ceiling.
-- A lattice node counts as held only by a path that goes down all the way to the raft. Tips on
-  other nodes move to trees.
+- A lattice node counts as held only by a path that goes down all the way to the raft, or to the
+  foot of a column the part cuts off from the raft that can drop straight down without touching the
+  part: onto the raft, or with landing on onto the highest surface below it (Tango
+  `locateOnNeightbor`). Tips on other nodes move to trees.
 - `find_cups` warns about suction cups; they do not add to the load model.
 - Not done: prune pass, Euler buckling check, base perforation and
-  non-hull base shapes, slot-angle variants, lattice grid rotation, painted regions (box only).
+  non-hull base shapes, slot-angle variants, painted regions (box only).
 - Load pass treats anything touching the plate as held.

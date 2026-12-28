@@ -356,6 +356,24 @@ fn shelves() -> Mesh {
     ])
 }
 
+/// A ceiling over a low landing pad: the lattice columns under the ceiling can
+/// stand on the pad instead of running down to the raft. A thin back wall ties
+/// the pad to the ceiling so the lattice carries the pair as one structure and
+/// neither plate floats on its own. The pad is kept smaller than the ceiling so
+/// it does not block the lattice from reaching the ceiling anchors; after the
+/// lift its top face sits in the `(base, foot]` window the landing pass uses.
+fn ceiling_and_shelf() -> Mesh {
+    join(&[
+        // Ceiling slab: the broad overhang the lattice scaffold hangs from.
+        boxed(Vec3::new(-20.0, -14.0, 24.0), Vec3::new(20.0, 14.0, 26.0)),
+        // Landing pad: a slab below the ceiling whose top face is the landing
+        // target for the raised columns.
+        boxed(Vec3::new(-15.0, -10.0, 16.0), Vec3::new(15.0, 10.0, 18.0)),
+        // Thin back wall tying the pad top to the ceiling underside.
+        boxed(Vec3::new(-15.0, -10.0, 18.0), Vec3::new(15.0, -8.0, 24.0)),
+    ])
+}
+
 #[test]
 fn no_strut_ends_in_mid_air() {
     use glam::{Affine3A, Quat};
@@ -392,6 +410,100 @@ fn no_strut_ends_in_mid_air() {
             assert!(bad.is_empty(), "{preset:?} {name}: {bad:?}");
         }
     }
+}
+
+/// The lattice knobs must change the structure, not just the parameters.
+#[test]
+fn lattice_knobs_change_the_structure() {
+    let build = |edit: &dyn Fn(&mut SupportParams)| {
+        let mut params = SupportParams {
+            mode: Mode::Lattice,
+            z_lift_mm: 15.0,
+            ..Default::default()
+        };
+        edit(&mut params);
+        params.validate().unwrap();
+        let part = lift(&flat(), params.z_lift_mm);
+        let set = SupportSet::generate(&part, params).unwrap();
+        let sup = set.build(&part);
+        let r = validate(&part, &set, &sup);
+        assert!(sup.lattice);
+        assert!(
+            r.islands.is_empty() && r.collisions.is_empty() && r.unrouted.is_empty(),
+            "{r:?}"
+        );
+        sup
+    };
+    // Order-independent strut fingerprints: a knob that moves geometry has to
+    // change them.
+    type Key = (f32, f32, f32, f32, f32, f32, f32, bool);
+    let keys = |sup: &Supports| {
+        let mut v: Vec<Key> = sup
+            .struts
+            .iter()
+            .map(|s| (s.a.x, s.a.y, s.a.z, s.b.x, s.b.y, s.b.z, s.radius, s.lands))
+            .collect();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v
+    };
+    let plain = build(&mut |_| {});
+    // Taper: the foot carries thicker members than the top. Use a strong taper
+    // so the lattice members out-thickness the tree merge trunks (capped 2*r0).
+    let tapered = build(&mut |p| p.lattice_taper = 2.0);
+    let widest = tapered.struts.iter().map(|s| s.radius).fold(0.0, f32::max);
+    let plain_max = plain.struts.iter().map(|s| s.radius).fold(0.0, f32::max);
+    if std::env::var_os("SSLICER_DEBUG").is_some() {
+        eprintln!("[knobs] widest={widest} plain_max={plain_max}");
+    }
+    assert!(widest > plain_max + 0.1);
+    // The thick members sit low, not high.
+    let mid = |s: &Strut| (s.a.z + s.b.z) * 0.5;
+    let mean = tapered.struts.iter().map(mid).sum::<f32>() / tapered.struts.len() as f32;
+    let thick: Vec<f32> = tapered
+        .struts
+        .iter()
+        .filter(|s| s.radius >= 0.9 * widest)
+        .map(mid)
+        .collect();
+    assert!(!thick.is_empty());
+    assert!(thick.iter().cloned().fold(f32::NEG_INFINITY, f32::max) < mean);
+    // Turning the grid and avoiding stubby branches must also move geometry.
+    assert_ne!(
+        keys(&plain),
+        keys(&build(&mut |p| p.lattice_rotate_deg = 37.0))
+    );
+    assert_ne!(keys(&plain), keys(&build(&mut |p| p.branch_min_mm = 6.0)));
+}
+
+#[test]
+fn lattice_can_stand_on_the_part() {
+    let build = |land: bool| {
+        let mut params = SupportParams {
+            mode: Mode::Lattice,
+            allow_part_landing: land,
+            ..Default::default()
+        };
+        // Raise the lift so a full lattice cell fits under the ceiling; the
+        // shelf then hangs below the scaffold as a landing surface.
+        params.fit_lift();
+        let part = lift(&ceiling_and_shelf(), params.z_lift_mm);
+        let set = SupportSet::generate(&part, params).unwrap();
+        let sup = set.build(&part);
+        let r = validate(&part, &set, &sup);
+        assert!(sup.lattice);
+        // The space above the pad is out of reach of the raft, so only a
+        // lattice that may land serves every contact under the ceiling.
+        assert!(r.islands.is_empty() && r.collisions.is_empty(), "{r:?}");
+        assert_eq!(r.unrouted.is_empty(), land, "{} lost", r.unrouted.len());
+        (part, set, sup)
+    };
+    let (_part, _set, sup) = build(false);
+    // Without landing, nothing touches the part outside the raft.
+    assert!(sup.struts.iter().all(|s| !s.lands));
+    let (part, set, sup) = build(true);
+    // Columns under the ceiling stand on the shelf instead of the raft.
+    assert!(sup.struts.iter().any(|s| s.lands));
+    assert!(dangling(&part, &set, &sup).is_empty());
 }
 
 #[test]

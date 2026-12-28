@@ -65,6 +65,11 @@ pub struct SupportParams {
     pub diamond_angle_deg: f32,
     pub height_width_ratio: u32,
     pub max_extend: u32,
+    /// Turns the lattice grid around the Z axis (Tango `rotateAngle`).
+    pub lattice_rotate_deg: f32,
+    /// Extra member thickness at the foot of the lattice (Tango cluster
+    /// `bottomWidth`/`topWidth`): 0 = uniform, 1 = the bottom is twice the top.
+    pub lattice_taper: f32,
     pub simplify_level: u32,
     pub foot_height_mm: f32,
     pub foot_radius_mm: f32,
@@ -78,6 +83,9 @@ pub struct SupportParams {
     pub merge_distance_mm: f32,
     /// Longest a lattice tip branch may reach sideways to a node.
     pub branch_max_mm: f32,
+    /// Tip branches shorter than this are avoided when a longer node fits
+    /// (Tango `shortSupLength`: stubby contacts break off first).
+    pub branch_min_mm: f32,
     /// How far a contact head may tilt from straight down.
     pub head_max_tilt_deg: f32,
     /// Peel stress of the film, kPa.
@@ -117,6 +125,8 @@ impl SupportParams {
             diamond_angle_deg: 45.0,
             height_width_ratio: 4,
             max_extend: 1,
+            lattice_rotate_deg: 0.0,
+            lattice_taper: 0.5,
             simplify_level: 2,
             foot_height_mm: 0.5,
             foot_radius_mm: 1.5,
@@ -128,6 +138,7 @@ impl SupportParams {
             allow_part_landing: false,
             merge_distance_mm: 10.0,
             branch_max_mm: 10.0,
+            branch_min_mm: 1.0,
             head_max_tilt_deg: 60.0,
             sigma_film_kpa: 25.0,
             tau_tip_mpa: 4.0,
@@ -148,6 +159,7 @@ impl SupportParams {
                 strut_diameter_mm: 0.8,
                 diamond_width_mm: 8.0,
                 max_extend: 0,
+                lattice_taper: 0.3,
                 simplify_level: 3,
                 foot_radius_mm: 1.0,
                 base_height_mm: 0.8,
@@ -163,6 +175,7 @@ impl SupportParams {
                 strut_diameter_mm: 1.4,
                 height_width_ratio: 3,
                 max_extend: 2,
+                lattice_taper: 0.8,
                 simplify_level: 1,
                 foot_height_mm: 0.8,
                 foot_radius_mm: 2.0,
@@ -221,6 +234,9 @@ impl SupportParams {
             ("ball_diameter_mm", self.ball_diameter_mm, 0.0, 10.0),
             ("strut_diameter_mm", self.strut_diameter_mm, 0.1, 20.0),
             ("diamond_width_mm", self.diamond_width_mm, 2.0, 100.0),
+            ("lattice_rotate_deg", self.lattice_rotate_deg, 0.0, 360.0),
+            ("lattice_taper", self.lattice_taper, 0.0, 2.0),
+            ("branch_min_mm", self.branch_min_mm, 0.0, 50.0),
             ("foot_height_mm", self.foot_height_mm, 0.0, 20.0),
             ("foot_radius_mm", self.foot_radius_mm, 0.0, 20.0),
             ("base_height_mm", self.base_height_mm, 0.0, 20.0),
