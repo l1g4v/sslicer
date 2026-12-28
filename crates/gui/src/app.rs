@@ -1497,6 +1497,10 @@ pub(crate) mod tests {
         assert_eq!(h.state().info[0].volume_ml, solid);
         click(&mut h, "Redo");
         assert!(h.state().info[0].volume_ml < solid * 0.8);
+        // Hollowing leaves the surface alone; the holes are a step of their own.
+        assert!(h.state().item().unwrap().holes.is_empty());
+        click(&mut h, "Auto generate drain holes");
+        assert_eq!(h.state().item().unwrap().holes.len(), 2);
 
         click(&mut h, "Next: Support");
         click(&mut h, "Generate supports");

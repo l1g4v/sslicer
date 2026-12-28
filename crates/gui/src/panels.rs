@@ -808,6 +808,31 @@ impl App {
         holes.show(ui, |ui| {
             Grid::new("hollow").num_columns(2).show(ui, |ui| {
                 number(ui, "Wall", &mut self.hollow.wall, 0.4, 20.0, " mm");
+            });
+            ui.collapsing("Advanced hollowing", |ui| self.hollow_params(ui));
+            if let Err(e) = self.hollow.validate() {
+                ui.colored_label(BAD, e);
+            }
+            if ui.button("Hollow part").clicked() {
+                // Holes mark the surface, so they are a step of their own.
+                let opts = HollowOptions {
+                    drain_holes: 0,
+                    ..self.hollow
+                };
+                self.spawn_edit(
+                    ctx,
+                    "Hollowing",
+                    move |p, job| p.hollow(id, &opts, job),
+                    |app, (cavities, _)| {
+                        app.notice = Some(Notice::Info(format!(
+                            "Hollowed. Cavities: {cavities}. Each needs a drain hole, or liquid \
+                             resin stays trapped inside."
+                        )));
+                    },
+                );
+            }
+            ui.separator();
+            Grid::new("drain").num_columns(2).show(ui, |ui| {
                 number(
                     ui,
                     "Hole width",
@@ -817,28 +842,23 @@ impl App {
                     " mm",
                 );
                 let l = ui.label("Holes per cavity");
-                ui.add(DragValue::new(&mut self.hollow.drain_holes).range(0..=6))
+                ui.add(DragValue::new(&mut self.hollow.drain_holes).range(1..=6))
                     .labelled_by(l.id);
                 ui.end_row();
             });
-            ui.collapsing("Advanced hollowing", |ui| self.hollow_params(ui));
-            if let Err(e) = self.hollow.validate() {
-                ui.colored_label(BAD, e);
-            }
-            if self.hollow.drain_holes == 0 {
-                ui.colored_label(WARN, "Without holes, liquid resin stays trapped inside.");
-            }
-            ui.horizontal(|ui| {
-                if ui.button("Hollow part").clicked() {
+            ui.horizontal_wrapped(|ui| {
+                let auto = ui.button("Auto generate drain holes").on_hover_text(
+                    "Drains every cavity that is still closed. Each hole can be moved or deleted. \
+                     Removes this part's supports.",
+                );
+                if auto.clicked() {
                     let opts = self.hollow;
                     self.spawn_edit(
                         ctx,
-                        "Hollowing",
-                        move |p, job| p.hollow(id, &opts, job),
-                        |app, (cavities, holes)| {
-                            app.notice = Some(Notice::Info(format!(
-                                "Hollowed: {cavities} cavities, {holes} drain holes."
-                            )));
+                        "Adding drain holes",
+                        move |p, _| p.add_drain_holes(id, &opts),
+                        |app, n| {
+                            app.notice = Some(Notice::Info(format!("Drain holes added: {n}.")));
                         },
                     );
                 }

@@ -30,7 +30,7 @@ Desktop app, command line and MCP server on one shared core.
 ## Features
 
 - **Prepare:** move, rotate, scale, repair, find a good orientation, arrange several beds.
-- **Hollow:** even walls and automatic drain holes, or holes you place yourself and can still edit later.
+- **Hollow:** even walls, with drain holes you place yourself or have generated, and can still edit later.
 - **Split:** cut parts that are too big for the printer, with optional alignment pegs and a preview.
 - **Support:** lattice, tree or bars, generated from overhangs, mid-air areas and an estimate of the peel force. Supports find their way around the part, and every contact can be moved by hand.
 - **Check:** areas that start in mid-air, suction cups, supports that touch the part and overhangs without room for a support are listed, with a button that takes you there.
@@ -85,7 +85,7 @@ Press F1 for keys and mouse controls.
 
 **Inspect inside.** Before slicing, "Inspect inside" above the 3D view (or I) cuts the plate open at a height and shows that layer's cross-section. Drag the slider, type a height in mm, or use Up, Down, Page Up and Page Down. It changes only the view. Once the plate is sliced, the Slice step shows the finished layers instead.
 
-**Holes.** In the Prepare step, open "Hollow and drain holes", press "Place a hole" and click the surface. A white outline previews the hole; set diameter, depth or position, then "Apply hole". Click a listed hole, or its mouth in the view, to move, resize or delete it. Automatic drain holes can be edited the same way. Applying a change removes the part's supports. Holes that were already in an imported model cannot be removed, and splitting a part makes its holes permanent.
+**Holes.** "Hollow part" in the Prepare step, under "Hollow and drain holes", cuts no holes, so that none end up where they show. Press "Place a hole" and click the surface, or let "Auto generate drain holes" open every cavity that is still closed. A white outline previews the hole; set diameter, depth or position, then "Apply hole". Click a listed hole, or its mouth in the view, to move, resize or delete it. Automatic drain holes can be edited the same way. Applying a change removes the part's supports. Holes that were already in an imported model cannot be removed, and splitting a part makes its holes permanent.
 
 **Older projects** open with their plates as beds. Projects saved now need this version or newer.
 

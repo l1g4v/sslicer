@@ -25,7 +25,7 @@ use crate::mesh::import::import_scene;
 use crate::mesh::{Aabb, Mesh};
 use crate::prep::arrange::arrange;
 use crate::prep::history::Snapshot;
-use crate::prep::hollow::{DrainHole, HollowOptions, drill, hollow};
+use crate::prep::hollow::{DrainHole, HollowOptions, auto_holes, closed_cavities, drill, hollow};
 use crate::prep::orient::{OrientWeights, Orientation, auto_orient};
 use crate::prep::repair::{RepairOptions, RepairReport, repair};
 use crate::prep::split::{SplitOptions, SplitPlan, apply_split, plan_split};
@@ -559,6 +559,27 @@ impl Project {
         let holes = [item.holes.as_slice(), &out.holes].concat();
         item.compose(Arc::new(out.shell), holes)?;
         Ok(counts)
+    }
+
+    /// Adds automatic drain holes to every cavity that is still closed. They join
+    /// the part's editable holes. Removes supports. Nothing changes on error.
+    /// Returns the number of new holes.
+    pub fn add_drain_holes(&mut self, id: u32, opts: &HollowOptions) -> Result<usize> {
+        opts.validate().map_err(Error::Prep)?;
+        let mut item = self.get(id)?.clone();
+        let cavities = closed_cavities(&item.mesh, opts);
+        if cavities.is_empty() {
+            return Err(bad("the part has no closed cavity to drain"));
+        }
+        let source = item.source().clone();
+        let new = auto_holes(&source, &cavities, opts);
+        let holes = [item.holes.as_slice(), &new].concat();
+        item.compose(source, holes)?;
+        if !closed_cavities(&item.mesh, opts).is_empty() {
+            return Err(bad("a drain hole did not reach its cavity"));
+        }
+        *self.get_mut(id)? = item;
+        Ok(new.len())
     }
 
     /// Adds one hole by hand.

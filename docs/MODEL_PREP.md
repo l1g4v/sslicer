@@ -18,6 +18,7 @@ Asked on Telegram 2026-12-26, no reply in 5 minutes, so these were used:
 | `prep::arrange::arrange(&mut Scene, [x, y], gap)` | all placed, or error and no change |
 | `prep::hollow::hollow(&Mesh, &HollowOptions, &JobCtx)` | `Hollowed { mesh, cavities, holes }` |
 | `prep::hollow::drill(&Mesh, &[DrainHole])` | manual holes |
+| `Project::add_drain_holes(id, &HollowOptions)` | automatic holes for cavities still closed; the app hollows with `drain_holes: 0` and offers this as its own button |
 | `prep::split::plane_cut(&Mesh, Plane)` | capped pieces, negative side first |
 | `prep::split::plan_split(&Mesh, &SplitOptions)` | `SplitPlan { cuts, parts (preview), connectors, pegs, score }` |
 | `prep::split::apply_split(&Mesh, &SplitPlan)` | final parts with connectors |

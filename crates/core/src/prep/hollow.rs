@@ -7,7 +7,7 @@ use manifold3d::{ExecutionContext, Manifold};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::{rod, shells, solid, to_mesh};
+use super::{rod, shells, solid, submesh, to_mesh, volume};
 use crate::error::{Error, Result};
 use crate::mesh::Mesh;
 use crate::slice::JobCtx;
@@ -103,6 +103,13 @@ impl HollowOptions {
             }
         }
         Ok(())
+    }
+
+    /// Grid size for a part of this size.
+    fn cell(&self, size: Vec3) -> f32 {
+        self.voxel
+            .unwrap_or_else(|| (self.wall / 4.0).min(0.5))
+            .max(size.max_element() / 508.0)
     }
 }
 
@@ -218,21 +225,7 @@ pub fn hollow(mesh: &Mesh, opts: &HollowOptions, ctx: &JobCtx) -> Result<Hollowe
         to_mesh(&voids.iter().fold(model, |shell, v| shell.difference(v)))
     };
     let meshes: Vec<Mesh> = cavities.iter().map(to_mesh).collect();
-    let mut holes = Vec::new();
-    for c in &meshes {
-        for p in drain_targets(c, opts.drain_holes, field.h) {
-            let q = closest_on_surface(mesh, p);
-            let direction = (p - q).normalize_or(Vec3::Z);
-            // Auto depth breaks 1 mm through on both sides; a fixed depth is used as given.
-            let depth = opts.drain_depth_mm.unwrap_or(p.distance(q) + 2.0);
-            holes.push(DrainHole {
-                position: q - direction,
-                direction,
-                diameter: opts.drain_diameter,
-                depth,
-            });
-        }
-    }
+    let holes = place(mesh, &meshes, opts, field.h);
     let mut out = shell.clone();
     if !holes.is_empty() {
         out = drill(&out, &holes)?;
@@ -246,6 +239,46 @@ pub fn hollow(mesh: &Mesh, opts: &HollowOptions, ctx: &JobCtx) -> Result<Hollowe
         holes,
         shell,
     })
+}
+
+/// Holes from the outer surface into each cavity.
+fn place(outer: &Mesh, cavities: &[Mesh], opts: &HollowOptions, h: f32) -> Vec<DrainHole> {
+    let targets = (cavities.iter()).flat_map(|c| drain_targets(c, opts.drain_holes, h));
+    targets
+        .map(|p| {
+            let q = closest_on_surface(outer, p);
+            let direction = (p - q).normalize_or(Vec3::Z);
+            // Auto depth breaks 1 mm through on both sides; a fixed depth is used as given.
+            let depth = opts.drain_depth_mm.unwrap_or(p.distance(q) + 2.0);
+            DrainHole {
+                position: q - direction,
+                direction,
+                diameter: opts.drain_diameter,
+                depth,
+            }
+        })
+        .collect()
+}
+
+/// Cavities with no opening, at least [`HollowOptions::min_cavity_mm3`] large.
+/// Their surfaces are inside out.
+pub(crate) fn closed_cavities(mesh: &Mesh, opts: &HollowOptions) -> Vec<Mesh> {
+    let least = f64::from(opts.min_cavity_mm3).max(1e-6);
+    (shells(mesh).into_iter())
+        .map(|s| submesh(mesh, s))
+        .filter(|s| -volume(s) >= least)
+        .collect()
+}
+
+/// Automatic drain holes for `cavities` of `mesh`, placed as [`hollow`] does.
+pub(crate) fn auto_holes(mesh: &Mesh, cavities: &[Mesh], opts: &HollowOptions) -> Vec<DrainHole> {
+    let mut outer = Mesh::default();
+    (shells(mesh).into_iter())
+        .map(|s| submesh(mesh, s))
+        .filter(|s| volume(s) > 0.0)
+        .for_each(|s| append(&mut outer, &s));
+    let size = mesh.bounds().map_or(Vec3::ZERO, |b| b.size());
+    place(&outer, cavities, opts, opts.cell(size))
 }
 
 /// A cavity less a lattice of struts: rods along all three axes at the infill
@@ -434,10 +467,7 @@ impl Field {
                 opts.wall
             )));
         }
-        let h = opts
-            .voxel
-            .unwrap_or_else(|| (opts.wall / 4.0).min(0.5))
-            .max(size.max_element() / 508.0);
+        let h = opts.cell(size);
         let origin = b.min - Vec3::splat(h);
         let n = (size / h).ceil().to_array().map(|v| v as usize + 3);
         let band = opts.wall + 2.0 * h;

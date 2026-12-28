@@ -79,3 +79,51 @@ fn automatic_drain_holes_are_editable() {
     p.set_holes(id, Vec::new()).unwrap();
     assert!(volume(&p.get(id).unwrap().mesh) > drilled + 10.0);
 }
+
+#[test]
+fn drain_holes_can_be_added_after_hollowing() {
+    let opts = HollowOptions::default();
+    let sealed = HollowOptions {
+        drain_holes: 0,
+        ..opts
+    };
+    let mut p = Project::default();
+    let ctx = JobCtx::new();
+    let id = p.add("cube", cube(20.0), 0);
+    assert!(p.add_drain_holes(id, &opts).is_err(), "solid");
+    assert_eq!(p.hollow(id, &sealed, &ctx).unwrap(), (1, 0));
+    let shell = volume(&p.get(id).unwrap().mesh);
+
+    // Too short to get through the wall: nothing changes.
+    let short = HollowOptions {
+        drain_depth_mm: Some(1.5),
+        ..opts
+    };
+    assert!(p.add_drain_holes(id, &short).is_err());
+    assert!(p.get(id).unwrap().holes.is_empty());
+    assert_eq!(volume(&p.get(id).unwrap().mesh), shell);
+
+    // As good as in one go; equally low corners may trade places.
+    assert_eq!(p.add_drain_holes(id, &opts).unwrap(), 2);
+    let both = p.add("cube", cube(20.0), 0);
+    p.hollow(both, &opts, &ctx).unwrap();
+    let (a, b) = (p.get(id).unwrap(), p.get(both).unwrap());
+    for (x, y) in a.holes.iter().zip(&b.holes) {
+        assert!((x.position.z - y.position.z).abs() < 0.01, "{x:?} {y:?}");
+        assert!((x.depth - y.depth).abs() < 0.01);
+    }
+    assert!((volume(&a.mesh) - volume(&b.mesh)).abs() < 0.1);
+    // Nothing is closed any more, so a second press adds nothing.
+    assert!(p.add_drain_holes(id, &opts).is_err());
+
+    // A cavity opened by hand is left alone.
+    p.set_holes(id, vec![p.get(id).unwrap().holes[0]]).unwrap();
+    assert!(p.add_drain_holes(id, &opts).is_err());
+
+    // Struts in the cavity do not get in the way.
+    let mut struts = sealed;
+    struts.infill.enabled = true;
+    let id = p.add("ball", sslicer_core::uv_sphere(15.0, 48, 32), 0);
+    p.hollow(id, &struts, &ctx).unwrap();
+    assert!(p.add_drain_holes(id, &opts).unwrap() >= 2);
+}
