@@ -610,11 +610,26 @@ pub fn overhang_samples(
     let mut out: Vec<Sample> = (faces.par_iter())
         .filter(|(_, n)| is_down(*n))
         .flat_map_iter(|&(v, n)| {
-            let longest = (v[1] - v[0])
-                .length()
-                .max((v[2] - v[1]).length())
-                .max((v[0] - v[2]).length());
-            let m = ((longest / step).ceil() as usize).clamp(1, 512);
+            let sides = [0, 1, 2].map(|i| v[i].distance(v[(i + 1) % 3]));
+            let longest = sides[0].max(sides[1]).max(sides[2]);
+            let height = (v[1] - v[0]).cross(v[2] - v[0]).length() / longest;
+            let count = |length: f32| (length / step).ceil() as usize;
+            if longest > 8.0 * height {
+                // As many points across a sliver as along it could be 100 million
+                // for one part, so lay them in rows along its longest side.
+                let i = sides.iter().position(|s| *s == longest).unwrap_or(0);
+                let (a, b, tip) = (v[i], v[(i + 1) % 3], v[(i + 2) % 3]);
+                let rows = count(height).clamp(1, 64);
+                let mut points = (0..rows).flat_map(|row| {
+                    // The first row is the side itself: any higher misses the ends.
+                    let up = row as f32 / rows as f32;
+                    let (from, to) = (a.lerp(tip, up), b.lerp(tip, up));
+                    let m = count(from.distance(to)).clamp(1, 4096);
+                    (0..m).map(move |i| from.lerp(to, (i as f32 + 0.5) / m as f32))
+                });
+                return free(&mut points, n, false);
+            }
+            let m = count(longest).clamp(1, 512);
             // Cell centroids of a barycentric subdivision.
             let mut points = (0..m)
                 .flat_map(|i| (0..m - i).map(move |j| (i, j)))
@@ -654,6 +669,31 @@ mod tests {
     use crate::slice::{cpu::rasterize_layer, geometry::cross_section};
     use crate::support::geom::append;
     use crate::{Transform, uv_sphere};
+
+    /// A long thin face needs points along it, not a grid as fine across it.
+    #[test]
+    fn slivers_get_few_points_without_gaps() {
+        let (a, b, c) = (
+            Vec3::new(0.0, 0.0, 5.0),
+            Vec3::new(200.0, 0.0, 5.0),
+            Vec3::new(90.0, 0.05, 5.0),
+        );
+        let mesh = Mesh {
+            vertices: vec![a, b, c],
+            triangles: vec![[0, 2, 1]].into(),
+        };
+        let p = super::super::SupportParams::default();
+        let near = Near::new(6.0, &[]);
+        let samples = overhang_samples(&mesh, &p, &[], &near, None);
+        let inner: Vec<Vec3> = (samples.iter().filter(|s| !s.border))
+            .map(|s| s.pos)
+            .collect();
+        assert!(inner.len() < 2_000, "{}", inner.len());
+        for x in 0..=2000 {
+            let q = Vec3::new(x as f32 / 10.0, 0.0, 5.0);
+            assert!(inner.iter().any(|s| s.distance(q) < 0.3), "{q}");
+        }
+    }
 
     /// The span layers must hold the cells the pixel rasterizer fills, joined
     /// and linked as a plain flood fill over pixels would.
